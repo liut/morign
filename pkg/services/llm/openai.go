@@ -51,6 +51,126 @@ func (ou *openaiUsage) toUsage() *Usage {
 	}
 }
 
+// openAIError OpenAI 方言的错误体。openai/openrouter 为对象形态，ollama 可能是字符串形态。
+type openAIError struct {
+	Message  string          `json:"message"`
+	Type     string          `json:"type"`
+	Code     json.RawMessage `json:"code"`
+	Metadata *struct {
+		ErrorType string `json:"error_type"`
+	} `json:"metadata"`
+}
+
+// openAIErrorCodes OpenAI 方言（openai / openrouter / ollama）的错误码表。
+// OpenRouter 的 error.metadata.error_type 与 error.code / error.type 走同一张表。
+var openAIErrorCodes = errorCodeTables{
+	quota: map[string]bool{
+		"insufficient_quota":                true,
+		"credit_balance_exhausted":          true,
+		"organization_spend_limit_exceeded": true,
+		"project_spend_limit_exceeded":      true,
+		"api_key_spend_limit_exceeded":      true,
+		"organization_usage_limit_exceeded": true,
+		"payment_required":                  true, // OpenRouter error.metadata.error_type
+	},
+	rate: map[string]bool{
+		"rate_limit_error":    true,
+		"rate_limit_exceeded": true,
+		"slow_down":           true,
+	},
+	context: map[string]bool{
+		"context_length_exceeded": true,
+	},
+	overload: map[string]bool{
+		"overloaded_error":     true,
+		"provider_overloaded":  true, // OpenRouter error.metadata.error_type
+	},
+}
+
+// upstreamErrorInfo 上游错误体里解析出的结构化字段。
+type upstreamErrorInfo struct {
+	Code    string
+	Type    string
+	Message string
+	// MetaType 是 OpenRouter 的 error.metadata.error_type。
+	MetaType string
+}
+
+// candidates 参与错误码表匹配的候选值，优先级从高到低。
+// MetaType 排最前：OpenRouter 的 error.metadata.error_type 是跨 skin 稳定的归一化类型，
+// 而它的 error.code 常是数字形式的状态码。
+func (i upstreamErrorInfo) candidates() []string {
+	return []string{i.MetaType, i.Code, i.Type}
+}
+
+// parseOpenAIErrorObject 解析错误对象。ollama 的 error 是字符串形态，取不到结构化错误码。
+func parseOpenAIErrorObject(raw json.RawMessage) upstreamErrorInfo {
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return upstreamErrorInfo{Message: s}
+	}
+	var obj openAIError
+	_ = json.Unmarshal(raw, &obj)
+	info := upstreamErrorInfo{
+		Code:    rawCodeString(obj.Code),
+		Type:    obj.Type,
+		Message: obj.Message,
+	}
+	if obj.Metadata != nil {
+		info.MetaType = obj.Metadata.ErrorType
+	}
+	return info
+}
+
+// rawCodeString 错误码可能是字符串或数字（OpenRouter 用数字），统一取文本形态。
+func rawCodeString(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	return strings.TrimSpace(string(raw))
+}
+
+// parseOpenAIErrorBody 解析错误响应体，取出其中的 error 对象。
+func parseOpenAIErrorBody(body []byte) upstreamErrorInfo {
+	var envelope struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil || len(envelope.Error) == 0 {
+		return upstreamErrorInfo{}
+	}
+	return parseOpenAIErrorObject(envelope.Error)
+}
+
+// hasErrorPayload 判断错误载荷是否存在（区分缺失与 null）。
+func hasErrorPayload(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed != "" && trimmed != "null"
+}
+
+// classifyOpenAIError 判定 OpenAI 方言的失败性质。
+func classifyOpenAIError(status int, info upstreamErrorInfo) ErrorCategory {
+	if cat, ok := openAIErrorCodes.match(info.candidates()); ok {
+		return cat
+	}
+	return categoryFromStatus(status)
+}
+
+// newOpenAIError 构造 OpenAI 方言的上游错误。
+func newOpenAIError(provider string, status int, info upstreamErrorInfo, header http.Header) *UpstreamError {
+	return &UpstreamError{
+		Provider:   provider,
+		StatusCode: status,
+		Code:       info.Code,
+		Type:       info.Type,
+		Category:   classifyOpenAIError(status, info),
+		RetryAfter: parseRetryAfter(header, time.Now()),
+	}
+}
+
 // openAIProvider OpenAI Provider 实现
 type openAIProvider struct{}
 
@@ -82,10 +202,18 @@ func (p *openAIProvider) Chat(ctx context.Context, cfg *config, messages []Messa
 			} `json:"message"`
 		} `json:"choices"`
 		Usage *openaiUsage `json:"usage,omitempty"`
+		Error json.RawMessage `json:"error,omitempty"`
 	}
 
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return nil, fmt.Errorf("parse response: %w", err)
+	}
+
+	// 上游以 200 返回错误载荷（OpenRouter 常见）：既无 choices 也无内容，必须报错而非吞成空响应。
+	if hasErrorPayload(resp.Error) {
+		info := parseOpenAIErrorObject(resp.Error)
+		logger().Warn("response error payload", "code", info.Code, "type", info.Type)
+		return nil, newOpenAIError(providerName(cfg, "openai"), 0, info, nil)
 	}
 
 	if len(resp.Choices) == 0 {
@@ -181,7 +309,7 @@ func (p *openAIProvider) StreamChat(ctx context.Context, cfg *config, messages [
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBodyBytes))
 		if err != nil {
-			logger().Warn("create stream request failed", "err", err, "reqBody", string(reqBodyBytes))
+			logger().Warn("create stream request failed", "err", err, "reqBodyBytes", len(reqBodyBytes))
 			yield(nil, err)
 			return
 		}
@@ -201,20 +329,19 @@ func (p *openAIProvider) StreamChat(ctx context.Context, cfg *config, messages [
 
 		resp, err := hc.Do(req)
 		if err != nil {
-			logger().Warn("stream request failed", "err", err, "reqBody", string(reqBodyBytes))
-			yield(nil, err)
+			logger().Warn("stream request failed", "err", err, "reqBodyBytes", len(reqBodyBytes))
+			yield(nil, newTransportError(providerName(cfg, "openai"), err))
 			return
 		}
 
 		if resp.StatusCode >= 400 {
-			fmt.Fprintf(os.Stderr, "\n%s\n", string(reqBodyBytes))
-			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, errBodyLimit))
 			_ = resp.Body.Close()
-			errMsg := fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+			info := parseOpenAIErrorBody(respBody)
 			logger().Warn("stream response error",
 				"status", resp.StatusCode,
 				"respBody", string(respBody))
-			yield(nil, errMsg)
+			yield(nil, newOpenAIError(providerName(cfg, "openai"), resp.StatusCode, info, resp.Header))
 			return
 		}
 		defer func() { _ = resp.Body.Close() }()
@@ -227,14 +354,14 @@ func (p *openAIProvider) StreamChat(ctx context.Context, cfg *config, messages [
 			return yield(event, nil)
 		}
 
-		if err := p.parseStreamResponse(resp.Body, push, cfg.debug, cfg.logDir, cfg.model, messages, tools); err != nil {
+		if err := p.parseStreamResponse(resp.Body, push, providerName(cfg, "openai"), cfg.debug, cfg.logDir, cfg.model, messages, tools); err != nil {
 			yield(nil, err)
 		}
 	}
 }
 
 // parseStreamResponse 解析流式响应，通过 push 直接产出 *Event。
-func (p *openAIProvider) parseStreamResponse(body io.Reader, push Pusher, debug bool, logDir, model string, messages []Message, tools []ToolDefinition) error {
+func (p *openAIProvider) parseStreamResponse(body io.Reader, push Pusher, provider string, debug bool, logDir, model string, messages []Message, tools []ToolDefinition) error {
 	bufReader := bufio.NewReaderSize(body, 1024)
 
 	var currentToolCalls []ToolCall
@@ -291,14 +418,22 @@ func (p *openAIProvider) parseStreamResponse(body io.Reader, push Pusher, debug 
 				} `json:"delta"`
 				FinishReason FinishReason `json:"finish_reason"`
 			} `json:"choices"`
-			Model string       `json:"model"`
-			ID    string       `json:"id"`
-			Usage *openaiUsage `json:"usage,omitempty"`
+			Model string          `json:"model"`
+			ID    string          `json:"id"`
+			Usage *openaiUsage    `json:"usage,omitempty"`
+			Error json.RawMessage `json:"error,omitempty"`
 		}
 
 		if err := json.Unmarshal(noPrefixLine, &chunk); err != nil {
 			logger().Info("parse chunk fail", "err", err, "rawLine", rawLine)
 			return fmt.Errorf("parse chunk: %w", err)
+		}
+
+		// 上游以 200 返回错误载荷（OpenRouter 常见）：既无 choices 也无内容，必须报错而非吞成空流。
+		if hasErrorPayload(chunk.Error) {
+			info := parseOpenAIErrorObject(chunk.Error)
+			logger().Warn("stream chunk error", "code", info.Code, "type", info.Type)
+			return newOpenAIError(provider, 0, info, nil)
 		}
 
 		if len(chunk.Choices) == 0 {
@@ -440,13 +575,14 @@ func (p *openAIProvider) doRequest(ctx context.Context, cfg *config, endpoint st
 
 	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, newTransportError(providerName(cfg, "openai"), err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		info := parseOpenAIErrorBody(respBody)
+		return nil, newOpenAIError(providerName(cfg, "openai"), resp.StatusCode, info, resp.Header)
 	}
 
 	return respBody, nil

@@ -59,11 +59,47 @@ type ChatMessage struct {
 	// 把工具卡片从「已发起」更新到终态。结果正文不在报文里，需要时走 tool_result_read 回读。
 	ToolResult *ChatToolResult `json:"toolResult,omitempty"`
 
+	// ModelFallback 是模型降级或恢复的通知：前端按 kind 分流，展示当前这次回答
+	// 是由哪个模型给出的。通知消息不含增量内容。
+	ModelFallback *ChatModelFallback `json:"modelFallback,omitempty"`
+
+	// Error 是失败反馈：本次请求没有拿到可用回答。带该字段的报文之后才是结束消息，
+	// 前端据此区分失败与正常结束。
+	Error *ChatError `json:"error,omitempty"`
+
 	FinishReason string `json:"finishReason,omitempty"`
 
 	ConversationID string `json:"csid,omitempty"`
 
 	Title string `json:"title,omitempty"`
+}
+
+// ChatModelFallback 是降级/恢复通知的对外协议。
+type ChatModelFallback struct {
+	// Kind 通知类型：switched（本次发生切换）/ served_by_fallback（冷却窗口内由备用候选服务）/ restored（已回到主模型）。
+	Kind string `json:"kind"`
+	// FromModel 切换前的模型名。
+	FromModel string `json:"fromModel,omitempty"`
+	// FromProvider 切换前的供应商。
+	FromProvider string `json:"fromProvider,omitempty"`
+	// ToModel 切换后的模型名。
+	ToModel string `json:"toModel,omitempty"`
+	// ToProvider 切换后的供应商。
+	ToProvider string `json:"toProvider,omitempty"`
+	// Reason 失败性质码，取值见 llm.ErrorCategory；机器可读，供前端分流。
+	Reason string `json:"reason,omitempty"`
+	// Message 同一张文案表渲染出的可读说明。
+	Message string `json:"message,omitempty"`
+	// CooldownSeconds 主模型剩余冷却秒数，0 表示不在冷却中。
+	CooldownSeconds int `json:"cooldownSeconds,omitempty"`
+}
+
+// ChatError 是失败反馈的对外协议：只含归一化类别码与可读文案，不含上游原始错误串。
+type ChatError struct {
+	// Code 归一化类别码，或链路级失败码 chain_exhausted。
+	Code string `json:"code"`
+	// Message 可读文案。
+	Message string `json:"message"`
 }
 
 // ChatToolResult 是工具执行结果对外协议：只含元信息，不含结果正文。
@@ -105,4 +141,42 @@ func toolResultForJSON(tr *llm.ToolResult) *ChatToolResult {
 		Dur:    tr.DurationMS,
 		CLen:   tr.RuneCount,
 	}
+}
+
+// modelFallbackForJSON 把降级通知映射成对外协议。
+//
+// reason 是类别码，message 是同一张文案表渲染出的可读说明：两者并存，
+// 前端不必自己维护一份措辞映射。
+func modelFallbackForJSON(n *llm.ModelNotice) *ChatModelFallback {
+	if n == nil {
+		return nil
+	}
+	mf := &ChatModelFallback{
+		Kind:            n.Kind,
+		FromModel:       n.FromModel,
+		FromProvider:    n.FromProvider,
+		ToModel:         n.ToModel,
+		ToProvider:      n.ToProvider,
+		Reason:          n.Reason,
+		CooldownSeconds: n.CooldownSeconds,
+	}
+	switch {
+	case n.Reason != "":
+		mf.Message = llmErrorText(n.Reason)
+	case n.Kind == llm.NoticeKindRestored:
+		mf.Message = "已恢复到主模型"
+	case n.Kind == llm.NoticeKindServedByFallback:
+		mf.Message = "AI 服务暂不可用，正在由备用模型提供服务"
+	default:
+		mf.Message = llmErrorText(string(llm.CategoryUnknown))
+	}
+	return mf
+}
+
+// chatErrorForJSON 把失败码映射成对外协议。
+func chatErrorForJSON(code string) *ChatError {
+	if code == "" {
+		return nil
+	}
+	return &ChatError{Code: code, Message: llmErrorText(code)}
 }

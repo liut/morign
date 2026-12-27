@@ -27,6 +27,11 @@ type historyAdapter struct {
 }
 
 func (a *historyAdapter) AppendEvent(ctx context.Context, sessionID string, event *llm.Event) error {
+	// 通知事件不进持久化：它没有内容，也不构成一轮对话。
+	if event.Notice != nil {
+		return nil
+	}
+
 	// 工具结果不进 Redis 历史：它只进原始记录，模型上下文由原始记录投影生成。
 	if event.ToolResult != nil {
 		return a.appendToolRecord(ctx, event)
@@ -63,6 +68,12 @@ func (a *historyAdapter) AppendEvent(ctx context.Context, sessionID string, even
 		}
 		return a.appendMessage(ctx, sessionID, "assistant", event.Delta)
 	}
+}
+
+// AppendRawMessage 追加一条原始消息记录。归属由服务端从上下文推导，
+// 调用方不报归属，也不建配对历史。
+func (a *historyAdapter) AppendRawMessage(ctx context.Context, sessionID, role, content string) error {
+	return a.appendMessage(ctx, sessionID, role, content)
 }
 
 // appendMessage 写入一条原始消息记录。

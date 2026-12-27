@@ -18,7 +18,7 @@ type Pusher func(*Event, error) bool
 type Event struct {
 	ID        string // OID
 	Timestamp time.Time
-	Author string // "user" | "assistant" | toolName
+	Author string // "user" | "assistant" | toolName | "notice"
 
 	// 对话内容
 	Delta      string
@@ -28,6 +28,10 @@ type Event struct {
 	UserID     string // 用户标识，用于持久化 HistoryItem 时设置 UID
 	UserPrompt string // 用户提问，用于持久化 HistoryItem 时配对
 	Done       bool // 流式结束标记，零值 false = 未结束
+
+	// Notice 非 nil 表示这是降级/恢复/失败通知事件：不含增量内容，
+	// 且不进持久化路径（持久化适配层在入口统一拦截）。
+	Notice *ModelNotice
 
 	// 遥测
 	Usage    *Usage
@@ -43,6 +47,47 @@ type Event struct {
 	// 副作用
 	Actions EventActions
 }
+
+// ModelNotice 降级、恢复与失败的对外通知载荷。
+// Kind 区分三类通知，其余字段按类取用。
+type ModelNotice struct {
+	// Kind 通知类别，见 NoticeKind* 常量。
+	Kind string
+
+	// FromModel/FromProvider 切换前的模型与供应商；ToModel/ToProvider 切换后的。
+	FromModel    string
+	FromProvider string
+	ToModel      string
+	ToProvider   string
+
+	// Reason 触发本次切换的归一化类别码。
+	Reason string
+	// CooldownSeconds 主模型冷却窗口的剩余秒数。
+	CooldownSeconds int
+
+	// Code 失败通知的对外失败码：归一化类别码或链路级失败码。
+	Code string
+
+	// PartialDelta/PartialThink 本次失败尝试已产出的文本。
+	// 消费方按其长度从自己缓冲的尾部截断，从而把半截文本与后续完整答案分开。
+	PartialDelta string
+	PartialThink string
+}
+
+// 通知类别。
+const (
+	// NoticeKindSwitched 本次请求发生了候选切换。
+	NoticeKindSwitched = "switched"
+	// NoticeKindServedByFallback 冷却窗口内由备用候选服务，本次未发生切换。
+	NoticeKindServedByFallback = "served_by_fallback"
+	// NoticeKindRestored 主模型恢复。
+	NoticeKindRestored = "restored"
+	// NoticeKindFailed 最终失败。
+	NoticeKindFailed = "failed"
+)
+
+// AuthorNotice 通知事件的 Author。通知不进配对历史，用非 assistant 的固定值标识。
+const AuthorNotice = "notice"
 
 // ToolResult 携带单次工具调用的执行结果。
 type ToolResult struct {

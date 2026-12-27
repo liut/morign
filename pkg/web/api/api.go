@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/render"
@@ -52,6 +53,9 @@ type api struct {
 	toolreg  *tools.Registry
 	toolExec *agent.ToolExecutor
 	rnr      *runner.Runner
+	// chain 候选链状态持有者。Web 与所有频道共享同一个实例，
+	// 冷却窗口与不可用标记在进程内一致。
+	chain *agent.ModelChain
 }
 
 func init() {
@@ -110,7 +114,68 @@ func newapi(sto stores.Storage) *api {
 		toolreg:  toolreg,
 		toolExec: newToolExecutor(toolreg, sto.Convo()),
 		rnr:      runner.New(stores.NewSessionStore(sto), stores.NewHistoryStore(sto)),
+		chain:    buildModelChain(llmClient, settings.Current),
 	}
+}
+
+// buildModelChain 构造候选链状态持有者。
+//
+// 候选 0 是主模型：复用已构造好的 client，不另造一份。备用候选按编号顺序构造，
+// 构造失败的槽位跳过而不是让进程退出——一个备用不可用不该拖垮整个服务。
+//
+// 无论有没有备用候选都构造持有者：持有者非 nil 但链长为 1 时仍有退避重试，
+// 这与 CLI 的 nil 路径（不重试）语义不同。
+func buildModelChain(primary llm.Client, cfg *settings.Config) *agent.ModelChain {
+	candidates := []agent.ChainCandidate{{
+		Client:   primary,
+		Model:    cfg.Interact.Model,
+		Provider: cfg.Interact.Type,
+	}}
+
+	// 生效的候选是已配置的前缀：编号从 1 连续，某一级缺失则其后整队失效。
+	active := cfg.FallbackCandidates()
+	if configured := countConfiguredSlots(cfg.FallbackSlots()); configured > len(active) {
+		logger().Warn("fallback chain has gap: later slots ignored",
+			"active", len(active), "configured", configured)
+	}
+	for _, cand := range stores.NewFallbackCandidates(active) {
+		candidates = append(candidates, agent.ChainCandidate{
+			Client:   cand.Client,
+			Model:    cand.Model,
+			Provider: cand.Provider,
+		})
+	}
+
+	params := agent.ChainParams{
+		MaxRetries:    cfg.FallbackMaxRetries,
+		BackoffBase:   time.Duration(cfg.FallbackBackoffBaseMS) * time.Millisecond,
+		BackoffFactor: cfg.FallbackBackoffFactor,
+		BackoffMax:    time.Duration(cfg.FallbackBackoffMaxMS) * time.Millisecond,
+		Cooldown:      time.Duration(cfg.FallbackCooldownSeconds) * time.Second,
+		QuotaCooldown: time.Duration(cfg.FallbackQuotaCooldownSeconds) * time.Second,
+		ChainCooldown: time.Duration(cfg.FallbackChainCooldownSeconds) * time.Second,
+	}
+
+	// 装配结果说出来：生效的链长与每一级的模型、供应商。
+	// 槽位内层键名是 MORIGN_FALLBACK_<N>_APIKEY，与主模型的 API_KEY 拼写不同，
+	// 照主模型写法配会得到一条空链而不自知——这条日志是唯一的提示。
+	for i, c := range candidates {
+		logger().Info("model chain candidate", "index", i, "model", c.Model, "provider", c.Provider)
+	}
+	logger().Info("model chain ready", "length", len(candidates))
+
+	return agent.NewModelChain(candidates, params)
+}
+
+// countConfiguredSlots 统计已配置的槽位数。
+func countConfiguredSlots(slots []settings.FallbackSlot) int {
+	n := 0
+	for _, s := range slots {
+		if s.Configured() {
+			n++
+		}
+	}
+	return n
 }
 
 // Strap 注册路由到 chi.Router
@@ -196,7 +261,7 @@ func (a *api) Strap(router chi.Router) {
 	})
 
 	// 初始化平台适配器（HTTP webhook 回调等）
-	if err := InitChannels(router, &a.preset, a.sto, a.llm, a.toolreg); err != nil {
+	if err := InitChannels(router, &a.preset, a.sto, a.llm, a.toolreg, a.chain); err != nil {
 		logger().Warn("init channels failed", "err", err)
 	}
 
@@ -259,6 +324,19 @@ func apiFail(w http.ResponseWriter, r *http.Request, status int, err any) {
 		res["message"] = ret
 	}
 	render.JSON(w, r, res)
+}
+
+// apiFailLLM 模型调用失败的响应。
+//
+// 文案查类别码表，不透传上游错误串：上游串里可能带着端点与凭据片段，
+// 对用户也没有意义。code 仍是归一化类别码，前端据此分流。
+func apiFailLLM(w http.ResponseWriter, r *http.Request, status int, err error) {
+	code := llmErrorCode(err)
+	render.JSON(w, r, render.M{
+		"status":  status,
+		"code":    code,
+		"message": llmErrorText(code),
+	})
 }
 
 // apiOk 成功响应

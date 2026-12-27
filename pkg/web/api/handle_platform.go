@@ -32,10 +32,13 @@ type channelHandler struct {
 	toolreg  *tools.Registry
 	toolExec *agent.ToolExecutor
 	rnr      *runner.Runner
+	// chain 候选链状态持有者，与 Web 侧共享同一个实例：
+	// 冷却窗口与不可用标记在进程内必须一致。
+	chain *agent.ModelChain
 }
 
 // InitChannels initializes channel adapters from preset configuration.
-func InitChannels(r chi.Router, preset *aigc.Preset, sto stores.Storage, llmClient llm.Client, toolreg *tools.Registry) error {
+func InitChannels(r chi.Router, preset *aigc.Preset, sto stores.Storage, llmClient llm.Client, toolreg *tools.Registry, chain *agent.ModelChain) error {
 
 	// init Channels
 	channels.RegisterChannel("feishu", feishu.New)
@@ -52,6 +55,7 @@ func InitChannels(r chi.Router, preset *aigc.Preset, sto stores.Storage, llmClie
 		toolreg:  toolreg,
 		toolExec: newToolExecutor(toolreg, sto.Convo()),
 		rnr:      runner.New(stores.NewSessionStore(sto), stores.NewHistoryStore(sto)),
+		chain:    chain,
 	}
 
 	for name, cfg := range preset.Channels {
@@ -213,6 +217,7 @@ func (chh *channelHandler) handleStreamingReply(ctx context.Context, p channel.C
 		LLM:      chh.llm,
 		ToolExec: chh.toolExec,
 		MaxLoop:  settings.Current.MaxLoopIterations,
+		Chain:    chh.chain,
 	})
 
 	var contentBuilder strings.Builder
@@ -220,12 +225,14 @@ func (chh *channelHandler) handleStreamingReply(ctx context.Context, p channel.C
 	tracker := newTurnToolTracker()
 	ctx = contextWithTurnTracker(ctx, tracker)
 	var runErr error
+	// failCode 失败反馈的类别码，由终止通知带出。
+	var failCode string
 
 	for event, err := range loop.Run(ctx, messages, tools) {
 		if err != nil {
 			slog.Error("channel: agent loop error", "err", err)
 			runErr = err
-			errStr := translateLLMErrorToUser(err)
+			errStr := channelErrorText(failCode, err)
 			if streamID != "" {
 				if finishErr := sr.FinishStream(ctx, msg.ReplyCtx, streamID, errStr); finishErr != nil {
 					slog.Warn("channel: finish stream after error failed, falling back to Reply", "err", finishErr)
@@ -236,6 +243,19 @@ func (chh *channelHandler) handleStreamingReply(ctx context.Context, p channel.C
 			}
 			finishTurn(ctx, chh.sto.Convo(), turnID, "", tracker.called.Load(), runErr)
 			return
+		}
+
+		// 通知事件：降级或恢复。走独立消息通道提示，不新开流、不打断进行中的回复。
+		if event.Notice != nil {
+			if event.Notice.Kind == llm.NoticeKindFailed {
+				failCode = event.Notice.Code
+			}
+			if text := channelNoticeText(event.Notice); text != "" {
+				if sendErr := p.Send(ctx, msg.ReplyCtx, text); sendErr != nil {
+					slog.Warn("channel: send notice failed", "err", sendErr)
+				}
+			}
+			continue
 		}
 
 		// Skip tool result events — they are internal to the agent loop
@@ -312,10 +332,21 @@ func (chh *channelHandler) handleRegularReply(ctx context.Context, p channel.Cha
 		LLM:      chh.llm,
 		ToolExec: chh.toolExec,
 		MaxLoop:  settings.Current.MaxLoopIterations,
+		Chain:    chh.chain,
 		// 非流式没有事件流：工具调用轨迹靠回调送进持久化路径。
 		OnToolResult: func(ctx context.Context, ev *llm.Event) {
 			if err := chh.rnr.Persist(ctx, cs.GetID(), ev); err != nil {
 				slog.Warn("channel: persist tool record failed", "err", err)
+			}
+		},
+		// 非流式没有事件流：降级与恢复通知靠回调发出。
+		OnNotice: func(ctx context.Context, notice *llm.ModelNotice) {
+			text := channelNoticeText(notice)
+			if text == "" {
+				return
+			}
+			if err := p.Send(ctx, msg.ReplyCtx, text); err != nil {
+				slog.Warn("channel: send notice failed", "err", err)
 			}
 		},
 	})
@@ -326,7 +357,7 @@ func (chh *channelHandler) handleRegularReply(ctx context.Context, p channel.Cha
 	if err != nil {
 		slog.Error("channel: chat execution failed",
 			"channel", p.Name(), "error", err)
-		channelReplyError(p, msg, "AI processing failed")
+		channelReplyError(p, msg, translateLLMErrorToUser(err))
 		return
 	}
 
@@ -358,23 +389,43 @@ func channelReplyError(p channel.Channel, msg *channel.Message, errorText string
 	}
 }
 
-// translateLLMErrorToUser converts LLM errors to user-friendly messages.
+// translateLLMErrorToUser 把模型调用错误转成用户可读文案。
+//
+// 按归一化类别码查表，不做字符串匹配：上游错误文案随供应商与版本变化，
+// 字符串匹配正是本特性要根除的判定方式。
 func translateLLMErrorToUser(err error) string {
 	if err == nil {
 		return ""
 	}
-	errStr := err.Error()
-	switch {
-	case strings.Contains(errStr, "context deadline exceeded"):
-		return "请求超时，请稍后重试"
-	case strings.Contains(errStr, "rate limit"):
-		return "请求过于频繁，请稍后重试"
-	case strings.Contains(errStr, "overloaded"):
-		return "当前负载较高，请稍后重试"
-	case strings.Contains(errStr, "model not found"):
-		return "AI 服务暂时不可用"
+	return llmErrorTextOf(err)
+}
+
+// channelErrorText 取失败文案。终止通知带出的类别码优先：它区分了
+// 「所有候选都没成」与「不知道哪错了」。
+func channelErrorText(code string, err error) string {
+	if code != "" {
+		return llmErrorText(code)
+	}
+	return translateLLMErrorToUser(err)
+}
+
+// channelNoticeText 频道侧的通知文案：一句简短提示。
+//
+// 频道拿不到降级的完整事实，独立消息的位置也由平台决定，因此只提示事实，
+// 不展开细节。
+func channelNoticeText(notice *llm.ModelNotice) string {
+	if notice == nil {
+		return ""
+	}
+	switch notice.Kind {
+	case llm.NoticeKindSwitched:
+		return "主模型暂不可用，已切换至备用模型"
+	case llm.NoticeKindServedByFallback:
+		return "主模型暂不可用，正在由备用模型提供服务"
+	case llm.NoticeKindRestored:
+		return "已恢复到主模型"
 	default:
-		return "抱歉，发生了错误，请稍后重试"
+		return ""
 	}
 }
 

@@ -9,6 +9,9 @@ import (
 // consts
 const (
 	Name = "Morign"
+
+	// FallbackSlotCount 备用候选槽位数量（编译期常量）
+	FallbackSlotCount = 3
 )
 
 // Config ...
@@ -86,6 +89,23 @@ type Config struct {
 	MemoryPromoteW2S         int     `envconfig:"MEMORY_PROMOTE_W2S" default:"3"`
 	MemoryPromoteS2L         int     `envconfig:"MEMORY_PROMOTE_S2L" default:"10"`
 
+	// 备用模型候选槽位，编号从 1 连续。
+	// 必须声明在所有 Provider 字段之前：envconfig 按字段声明顺序处理，遇到第一个
+	// 缺失的 required 字段即返回，其后的字段不再被赋值。Provider.Model 带 required，
+	// 槽位若在其后，缺少 MORIGN_EMBEDDING_MODEL 的部署会连候选链一起被清零。
+	Fallback1 FallbackSlot `envconfig:"FALLBACK_1"`
+	Fallback2 FallbackSlot `envconfig:"FALLBACK_2"`
+	Fallback3 FallbackSlot `envconfig:"FALLBACK_3"`
+
+	// 候选链的重试与冷却参数
+	FallbackMaxRetries           int     `envconfig:"FALLBACK_MAX_RETRIES" default:"2" desc:"单个候选的重试次数"`
+	FallbackBackoffBaseMS        int     `envconfig:"FALLBACK_BACKOFF_BASE_MS" default:"500" desc:"退避基数（毫秒）"`
+	FallbackBackoffFactor        float64 `envconfig:"FALLBACK_BACKOFF_FACTOR" default:"2" desc:"退避倍数"`
+	FallbackBackoffMaxMS         int     `envconfig:"FALLBACK_BACKOFF_MAX_MS" default:"5000" desc:"单次退避上限（毫秒）"`
+	FallbackCooldownSeconds      int     `envconfig:"FALLBACK_COOLDOWN_SECONDS" default:"60" desc:"主模型短冷却（秒）"`
+	FallbackQuotaCooldownSeconds int     `envconfig:"FALLBACK_QUOTA_COOLDOWN_SECONDS" default:"600" desc:"额度耗尽长冷却（秒）"`
+	FallbackChainCooldownSeconds int     `envconfig:"FALLBACK_CHAIN_COOLDOWN_SECONDS" default:"5" desc:"候选链耗尽短冷却（秒）"`
+
 	Embedding Provider
 	Interact  Provider
 	Summarize Provider
@@ -109,6 +129,54 @@ type Provider struct {
 
 	Temperature    float64 `envconfig:"temperature"`
 	TimeoutSeconds int     `envconfig:"timeout"`
+}
+
+// FallbackSlot 备用模型候选槽位，字段语义与 Provider 一致，但不做必填校验：
+// 缺槽即视为未配置，而非加载失败。
+//
+// 内层字段一律不写 envconfig tag：键名由字段名派生（MORIGN_FALLBACK_<N>_MODEL /
+// _URL / _APIKEY / _TYPE…），且没有 tag 就没有 envconfig 的裸名回退，多个槽位因此
+// 不会读到同一个裸变量。注意 APIKEY 与主模型的 API_KEY 拼写不同。
+type FallbackSlot struct {
+	APIKey string
+	URL    string
+	Model  string
+	Type   string `default:"openai" desc:"provider type: openai, anthropic, openrouter, ollama"`
+	Debug  bool
+	LogDir string
+
+	Temperature    float64
+	TimeoutSeconds int
+}
+
+// Configured 槽位是否已配置：模型名非空，且 URL 或 APIKey 至少一个非空。
+// 半配置槽位视为未配置。
+func (s FallbackSlot) Configured() bool {
+	return s.Model != "" && (s.URL != "" || s.APIKey != "")
+}
+
+// AsProvider 转为等价的 Provider 配置。两者字段同名同序，转换在编译期保证一致。
+func (s FallbackSlot) AsProvider() Provider {
+	return Provider(s)
+}
+
+// FallbackSlots 按编号顺序返回全部备用槽位
+func (c *Config) FallbackSlots() []FallbackSlot {
+	return []FallbackSlot{c.Fallback1, c.Fallback2, c.Fallback3}
+}
+
+// FallbackCandidates 返回生效的备用候选链：按编号从 1 起取已配置的前缀，
+// 某一级未配置完整则该级及其后一律不生效。无备用候选时返回空切片。
+func (c *Config) FallbackCandidates() []FallbackSlot {
+	slots := c.FallbackSlots()
+	candidates := make([]FallbackSlot, 0, len(slots))
+	for _, s := range slots {
+		if !s.Configured() {
+			break
+		}
+		candidates = append(candidates, s)
+	}
+	return candidates
 }
 
 func (c *Config) GetOAuthName() string {

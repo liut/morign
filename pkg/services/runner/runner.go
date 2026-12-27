@@ -16,6 +16,9 @@ type SessionStore interface {
 // HistoryStore 对话历史持久化接口。
 type HistoryStore interface {
 	AppendEvent(ctx context.Context, sessionID string, event *llm.Event) error
+	// AppendRawMessage 追加一条原始消息记录。它不进配对历史，
+	// 用于承载「不该进上下文、但该留痕」的内容（如降级前的主模型半截回答）。
+	AppendRawMessage(ctx context.Context, sessionID, role, content string) error
 	CreateUsageRecord(ctx context.Context, sessionID string, event *llm.Event) error
 }
 
@@ -31,6 +34,11 @@ func New(sessionStore SessionStore, historyStore HistoryStore) *Runner {
 		sessionStore: sessionStore,
 		historyStore: historyStore,
 	}
+}
+
+// AppendRawMessage 追加一条原始消息记录，不进配对历史。
+func (r *Runner) AppendRawMessage(ctx context.Context, sessionID, role, content string) error {
+	return r.historyStore.AppendRawMessage(ctx, sessionID, role, content)
 }
 
 // Persist 持久化一个事件：追加历史、合并 StateDelta、记录用量。

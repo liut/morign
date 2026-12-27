@@ -88,6 +88,40 @@ func NewLLMClient(p *settings.Provider) (llm.Client, error) {
 	return llm.NewClient(opts...)
 }
 
+// FallbackCandidate 备用候选：可用的 llm client 及其标识
+type FallbackCandidate struct {
+	Client   llm.Client
+	Model    string
+	Provider string
+}
+
+// NewFallbackCandidate 由槽位构造备用候选。构造失败返回错误由调用方处理，
+// 不退出进程——主模型的 initLLMClient 才会 os.Exit。
+func NewFallbackCandidate(s settings.FallbackSlot) (FallbackCandidate, error) {
+	p := s.AsProvider()
+	client, err := NewLLMClient(&p)
+	if err != nil {
+		return FallbackCandidate{}, err
+	}
+	return FallbackCandidate{Client: client, Model: p.Model, Provider: p.Type}, nil
+}
+
+// NewFallbackCandidates 按顺序构造备用候选链；单个槽位构造失败则跳过并记日志，
+// 其余候选仍可用。
+func NewFallbackCandidates(slots []settings.FallbackSlot) []FallbackCandidate {
+	candidates := make([]FallbackCandidate, 0, len(slots))
+	for i, s := range slots {
+		candidate, err := NewFallbackCandidate(s)
+		if err != nil {
+			logger().Warn("create fallback llm client failed, slot skipped",
+				"slot", i+1, "model", s.Model, "provider", s.Type, "err", err)
+			continue
+		}
+		candidates = append(candidates, candidate)
+	}
+	return candidates
+}
+
 // GetLLMEmbeddingClient 获取 Embedding 用 LLM Client
 func GetLLMEmbeddingClient() llm.Client {
 	llmOnce.Do(initLLMClients)

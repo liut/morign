@@ -4596,6 +4596,19 @@
                 }
             }
         },
+        "api.ChatError": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "description": "Code 归一化类别码，或链路级失败码 chain_exhausted。",
+                    "type": "string"
+                },
+                "message": {
+                    "description": "Message 可读文案。",
+                    "type": "string"
+                }
+            }
+        },
         "api.ChatMessage": {
             "type": "object",
             "properties": {
@@ -4605,11 +4618,27 @@
                 "delta": {
                     "type": "string"
                 },
+                "error": {
+                    "description": "Error 是失败反馈：本次请求没有拿到可用回答。带该字段的报文之后才是结束消息，\n前端据此区分失败与正常结束。",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/api.ChatError"
+                        }
+                    ]
+                },
                 "finishReason": {
                     "type": "string"
                 },
                 "id": {
                     "type": "string"
+                },
+                "modelFallback": {
+                    "description": "ModelFallback 是模型降级或恢复的通知：前端按 kind 分流，展示当前这次回答\n是由哪个模型给出的。通知消息不含增量内容。",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/api.ChatModelFallback"
+                        }
+                    ]
                 },
                 "name": {
                     "type": "string"
@@ -4653,6 +4682,43 @@
                         "type": "object",
                         "additionalProperties": {}
                     }
+                }
+            }
+        },
+        "api.ChatModelFallback": {
+            "type": "object",
+            "properties": {
+                "cooldownSeconds": {
+                    "description": "CooldownSeconds 主模型剩余冷却秒数，0 表示不在冷却中。",
+                    "type": "integer"
+                },
+                "fromModel": {
+                    "description": "FromModel 切换前的模型名。",
+                    "type": "string"
+                },
+                "fromProvider": {
+                    "description": "FromProvider 切换前的供应商。",
+                    "type": "string"
+                },
+                "kind": {
+                    "description": "Kind 通知类型：switched（本次发生切换）/ served_by_fallback（冷却窗口内由备用候选服务）/ restored（已回到主模型）。",
+                    "type": "string"
+                },
+                "message": {
+                    "description": "Message 同一张文案表渲染出的可读说明。",
+                    "type": "string"
+                },
+                "reason": {
+                    "description": "Reason 失败性质码，取值见 llm.ErrorCategory；机器可读，供前端分流。",
+                    "type": "string"
+                },
+                "toModel": {
+                    "description": "ToModel 切换后的模型名。",
+                    "type": "string"
+                },
+                "toProvider": {
+                    "description": "ToProvider 切换后的供应商。",
+                    "type": "string"
                 }
             }
         },

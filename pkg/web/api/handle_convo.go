@@ -139,15 +139,23 @@ func (a *api) postChat(w http.ResponseWriter, r *http.Request) {
 	ccr := a.prepareChatRequest(r.Context(), &param)
 	ccr.isSSE = isSSE
 
+	// 非流式没有事件流：降级与恢复通知靠回调收进响应体。
+	var notices []*llm.ModelNotice
+
 	loop := agent.NewAgentLoop(agent.AgentLoopConfig{
 		LLM:      a.llm,
 		ToolExec: a.toolExec,
 		MaxLoop:  settings.Current.MaxLoopIterations,
+		// 候选链与频道侧共享同一个持有者：冷却窗口在进程内一致。
+		Chain: a.chain,
 		// 非流式没有事件流：工具调用轨迹靠回调送进持久化路径。
 		OnToolResult: func(ctx context.Context, ev *llm.Event) {
 			if err := a.rnr.Persist(context.WithoutCancel(ctx), ccr.cs.GetID(), ev); err != nil {
 				logger().Info("persist tool record fail", "err", err)
 			}
+		},
+		OnNotice: func(ctx context.Context, notice *llm.ModelNotice) {
+			notices = append(notices, notice)
 		},
 	})
 
@@ -184,7 +192,8 @@ func (a *api) postChat(w http.ResponseWriter, r *http.Request) {
 	answer, err := loop.RunNonStreaming(tctx, ccr.messages, ccr.tools)
 	finishTurn(r.Context(), a.sto.Convo(), ccr.turnID, answer, tracker.called.Load(), err)
 	if err != nil {
-		apiFail(w, r, 500, err)
+		// 文案查类别码表，不透传上游错误串：机器串对用户没有意义。
+		apiFailLLM(w, r, 500, err)
 		return
 	}
 	logger().Info("chat", "answer", answer)
@@ -202,6 +211,10 @@ func (a *api) postChat(w http.ResponseWriter, r *http.Request) {
 
 	var cm ChatMessage
 	cm.Text = answer
+	// 降级通知下发：响应体是这条链路的下发通道。
+	if len(notices) > 0 {
+		cm.ModelFallback = modelFallbackForJSON(notices[len(notices)-1])
+	}
 	render.JSON(w, r, &cm)
 }
 
@@ -257,6 +270,8 @@ func (a *api) handleSSEStream(w http.ResponseWriter, r *http.Request, ctx contex
 		chunkIdx       int
 		lastWriteEmpty bool
 		runErr         error
+		// failCode 失败反馈的类别码，由终止通知带出。
+		failCode string
 	)
 
 	for event, err := range loop.Run(cctx, ccr.messages, ccr.tools) {
@@ -264,6 +279,28 @@ func (a *api) handleSSEStream(w http.ResponseWriter, r *http.Request, ctx contex
 			logger().Info("agent loop error", "err", err)
 			runErr = err
 			break
+		}
+
+		// 通知事件：降级、恢复或终止。写一条带通知字段的消息，不累加进 answer。
+		if event.Notice != nil {
+			notice := event.Notice
+			if notice.Kind == llm.NoticeKindFailed {
+				failCode = notice.Code
+			}
+			var partial string
+			answer, think, partial = applyNotice(answer, think, notice)
+			// 被截掉的半截文本只进原始记录，不进配对历史：配对历史里只有最终
+			// 那次成功产出的完整答案。
+			if partial != "" {
+				if err := a.rnr.AppendRawMessage(context.WithoutCancel(cctx), ccr.cs.GetID(), "assistant", partial); err != nil {
+					logger().Info("persist partial record fail", "err", err)
+				}
+			}
+			chunkIdx++
+			if !writeModelFallback(w, strconv.Itoa(chunkIdx), notice) {
+				break
+			}
+			continue
 		}
 
 		if event.ToolResult != nil {
@@ -370,6 +407,15 @@ func (a *api) handleSSEStream(w http.ResponseWriter, r *http.Request, ctx contex
 
 	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
 	defer cancel()
+
+	// 失败反馈先于结束消息：前端据此区分失败与正常结束。
+	if runErr != nil {
+		if failCode == "" {
+			failCode = llmErrorCode(runErr)
+		}
+		chunkIdx++
+		_ = writeChatError(w, strconv.Itoa(chunkIdx), failCode)
+	}
 
 	var doneCm ChatMessage
 	chunkIdx++
@@ -549,6 +595,50 @@ func applyToolResult(cm *ChatMessage, event *llm.Event) {
 func writeToolResult(w io.Writer, id string, event *llm.Event) bool {
 	var cm ChatMessage
 	applyToolResult(&cm, event)
+	return writeEvent(w, id, &cm)
+}
+
+// truncateTail 从文本尾部截掉 n 个字符。n 大于等于文本长度时返回空串。
+func truncateTail(s string, n int) string {
+	if n <= 0 {
+		return s
+	}
+	runes := []rune(s)
+	if n >= len(runes) {
+		return ""
+	}
+	return string(runes[:len(runes)-n])
+}
+
+// applyNotice 处理通知带来的半截文本：把它从 answer / think 的尾部切掉，
+// 并返回被切掉的那段文本。
+//
+// 失败尝试一定是本次请求的最后一次产出，半截文本因此就在缓冲的尾部，
+// 尾部截断即精确切分。切分后 answer 只剩这次请求真正产出的内容。
+func applyNotice(answer, think string, notice *llm.ModelNotice) (string, string, string) {
+	if notice == nil {
+		return answer, think, ""
+	}
+	runes := []rune(answer)
+	cut := len([]rune(notice.PartialDelta))
+	if cut > len(runes) {
+		cut = len(runes)
+	}
+	partial := string(runes[len(runes)-cut:])
+	return string(runes[:len(runes)-cut]), truncateTail(think, len([]rune(notice.PartialThink))), partial
+}
+
+// writeModelFallback 把降级通知写成一条 SSE 消息。
+func writeModelFallback(w io.Writer, id string, notice *llm.ModelNotice) bool {
+	var cm ChatMessage
+	cm.ModelFallback = modelFallbackForJSON(notice)
+	return writeEvent(w, id, &cm)
+}
+
+// writeChatError 把失败反馈写成一条 SSE 消息。
+func writeChatError(w io.Writer, id string, code string) bool {
+	var cm ChatMessage
+	cm.Error = chatErrorForJSON(code)
 	return writeEvent(w, id, &cm)
 }
 

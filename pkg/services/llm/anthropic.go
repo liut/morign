@@ -16,6 +16,82 @@ import (
 
 const anthropicVersion = "2023-06-01"
 
+// anthropicError Anthropic 方言的错误体。
+type anthropicError struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+	Details *struct {
+		ErrorCode string `json:"error_code"`
+	} `json:"details"`
+}
+
+// anthropicErrorCodes Anthropic 的错误码表。
+var anthropicErrorCodes = errorCodeTables{
+	quota: map[string]bool{
+		"billing_error":                          true,
+		"enforced_spend_limit_reached":           true,
+		"contract_spend_limit_reached":           true,
+		"linked_organization_spend_limit_reached": true,
+	},
+	rate: map[string]bool{
+		"rate_limit_error":    true,
+		"ramp_limit_exceeded": true,
+	},
+	context: map[string]bool{
+		"context_length_exceeded": true,
+	},
+	overload: map[string]bool{
+		"overloaded_error": true,
+	},
+}
+
+// anthropicQuotaText Anthropic 长期以 400 + invalid_request_error 返回额度耗尽，
+// 只能靠 message 文本识别。
+const anthropicQuotaText = "credit balance is too low"
+
+// parseAnthropicError 解析 Anthropic 错误响应体。
+func parseAnthropicError(body []byte) upstreamErrorInfo {
+	var envelope struct {
+		Error *anthropicError `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Error == nil {
+		return upstreamErrorInfo{}
+	}
+	info := upstreamErrorInfo{
+		Type:    envelope.Error.Type,
+		Message: envelope.Error.Message,
+	}
+	if envelope.Error.Details != nil {
+		info.Code = envelope.Error.Details.ErrorCode
+	}
+	return info
+}
+
+// classifyAnthropicError 判定 Anthropic 的失败性质。
+func classifyAnthropicError(status int, info upstreamErrorInfo) ErrorCategory {
+	if cat, ok := anthropicErrorCodes.match([]string{info.Code, info.Type}); ok {
+		return cat
+	}
+	// 额度耗尽的文本兜底必须排在状态码兜底之前：它以 400 返回，
+	// 否则会被归到「请求格式错误」而不是「额度耗尽」。
+	if strings.Contains(strings.ToLower(info.Message), anthropicQuotaText) {
+		return CategoryQuotaExhausted
+	}
+	return categoryFromStatus(status)
+}
+
+// newAnthropicError 构造 Anthropic 方言的上游错误。
+func newAnthropicError(provider string, status int, info upstreamErrorInfo, header http.Header) *UpstreamError {
+	return &UpstreamError{
+		Provider:   provider,
+		StatusCode: status,
+		Code:       info.Code,
+		Type:       info.Type,
+		Category:   classifyAnthropicError(status, info),
+		RetryAfter: parseRetryAfter(header, time.Now()),
+	}
+}
+
 // anthropicProvider Anthropic Provider 实现
 type anthropicProvider struct{}
 
@@ -88,15 +164,14 @@ func (p *anthropicProvider) Chat(ctx context.Context, cfg *config, messages []Me
 	resp, err := hc.Do(req)
 	if err != nil {
 		logger().Warn("anthropic request failed", "err", err, "endpoint", endpoint)
-		return nil, err
+		return nil, newTransportError(providerName(cfg, "anthropic"), err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		errMsg := fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		logger().Warn("anthropic response error", "status", resp.StatusCode, "body", string(body))
-		return nil, errMsg
+		return nil, newAnthropicError(providerName(cfg, "anthropic"), resp.StatusCode, parseAnthropicError(body), resp.Header)
 	}
 
 	result, err := parseAnthropicResponse(body)
@@ -167,7 +242,7 @@ func (p *anthropicProvider) StreamChat(ctx context.Context, cfg *config, message
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBodyBytes))
 		if err != nil {
-			logger().Warn("create stream request failed", "err", err, "reqBody", string(reqBodyBytes))
+			logger().Warn("create stream request failed", "err", err, "reqBodyBytes", len(reqBodyBytes))
 			yield(nil, err)
 			return
 		}
@@ -188,23 +263,22 @@ func (p *anthropicProvider) StreamChat(ctx context.Context, cfg *config, message
 
 		resp, err := hc.Do(req)
 		if err != nil {
-			logger().Warn("stream request failed", "err", err, "reqBody", string(reqBodyBytes))
-			yield(nil, err)
+			logger().Warn("stream request failed", "err", err, "reqBodyBytes", len(reqBodyBytes))
+			yield(nil, newTransportError(providerName(cfg, "anthropic"), err))
 			return
 		}
 
-		if cfg.debug || resp.StatusCode >= 300 {
+		if cfg.debug {
 			fmt.Fprintf(os.Stderr, "\n%s\n%d bytes\n", string(reqBodyBytes), len(reqBodyBytes))
 		}
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, errBodyLimit))
 			_ = resp.Body.Close()
-			errMsg := fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
 			logger().Warn("stream response error",
 				"status", resp.StatusCode,
 				"respBody", string(respBody))
-			yield(nil, errMsg)
+			yield(nil, newAnthropicError(providerName(cfg, "anthropic"), resp.StatusCode, parseAnthropicError(respBody), resp.Header))
 			return
 		}
 		defer func() { _ = resp.Body.Close() }()
@@ -218,14 +292,14 @@ func (p *anthropicProvider) StreamChat(ctx context.Context, cfg *config, message
 			return yield(event, nil)
 		}
 
-		if err := p.parseStreamResponse(resp.Body, push, cfg.debug, cfg.logDir, cfg.model, messages, tools); err != nil {
+		if err := p.parseStreamResponse(resp.Body, push, providerName(cfg, "anthropic"), cfg.debug, cfg.logDir, cfg.model, messages, tools); err != nil {
 			yield(nil, err)
 		}
 	}
 }
 
 // parseStreamResponse 解析流式响应，通过 push 直接产出 *Event。
-func (p *anthropicProvider) parseStreamResponse(body io.Reader, push Pusher, debug bool, logDir, model string, messages []Message, tools []ToolDefinition) error {
+func (p *anthropicProvider) parseStreamResponse(body io.Reader, push Pusher, provider string, debug bool, logDir, model string, messages []Message, tools []ToolDefinition) error {
 	var currentToolCalls []ToolCall
 	var currentText strings.Builder
 	var thinkContent string
@@ -270,8 +344,11 @@ func (p *anthropicProvider) parseStreamResponse(body io.Reader, push Pusher, deb
 			continue
 		}
 
-		done, toolCalls := p.handleStreamEvent(se, &currentText, currentToolCalls, push, logDir, model, messages, tools, &thinkContent, &state)
+		done, toolCalls, err := p.handleStreamEvent(se, provider, &currentText, currentToolCalls, push, logDir, model, messages, tools, &thinkContent, &state)
 		currentToolCalls = toolCalls
+		if err != nil {
+			return err
+		}
 
 		if done {
 			logger().Info("stream done", "event_type", se.Type, "tool_calls_count", len(currentToolCalls))
@@ -323,6 +400,8 @@ type streamEvent struct {
 		Usage *anthropicUsage `json:"usage,omitempty"`
 	} `json:"message,omitempty"`
 	Usage *anthropicUsage `json:"usage,omitempty"`
+	// Error 是 SSE 的 error 事件携带的错误体。
+	Error *anthropicError `json:"error,omitempty"`
 }
 
 // parseStreamEvent 解析单个流事件
@@ -341,13 +420,25 @@ type anthropicStreamState struct {
 	usage      *Usage
 }
 
-// handleStreamEvent 处理流事件，通过 push 直接产出 *Event。返回是否结束及更新后的 toolCalls。
+// handleStreamEvent 处理流事件，通过 push 直接产出 *Event。返回是否结束、更新后的 toolCalls 与错误。
 // state 在 message_delta 算出、message_stop 复用：结束事件必须自带 StopReason 与 Usage。
-func (p *anthropicProvider) handleStreamEvent(se streamEvent, currentText *strings.Builder, currentToolCalls []ToolCall,
+func (p *anthropicProvider) handleStreamEvent(se streamEvent, provider string, currentText *strings.Builder, currentToolCalls []ToolCall,
 	push Pusher, logDir, model string, messages []Message, tools []ToolDefinition, thinkContent *string,
 	state *anthropicStreamState) (
-	bool, []ToolCall) {
+	bool, []ToolCall, error) {
 	switch se.Type {
+	case "error":
+		// SSE 的 error 事件必须终止流，否则得到一个无错误的空答案。
+		info := upstreamErrorInfo{}
+		if se.Error != nil {
+			info.Type = se.Error.Type
+			info.Message = se.Error.Message
+			if se.Error.Details != nil {
+				info.Code = se.Error.Details.ErrorCode
+			}
+		}
+		logger().Warn("stream error event", "code", info.Code, "type", info.Type)
+		return true, currentToolCalls, newAnthropicError(provider, 0, info, nil)
 	case "content_block_start":
 			// 开始新的内容块，检查是否是 tool_use 类型
 		if se.ContentBlock != nil && se.ContentBlock.Type == "tool_use" {
@@ -375,7 +466,7 @@ func (p *anthropicProvider) handleStreamEvent(se streamEvent, currentText *strin
 				ToolCalls: currentToolCalls,
 
 			}, nil) {
-				return true, currentToolCalls
+				return true, currentToolCalls, nil
 			}
 		case "thinking_delta":
 			*thinkContent += se.Delta.Thinking
@@ -386,7 +477,7 @@ func (p *anthropicProvider) handleStreamEvent(se streamEvent, currentText *strin
 				Think:     se.Delta.Thinking,
 
 			}, nil) {
-				return true, currentToolCalls
+				return true, currentToolCalls, nil
 			}
 		case "input_json_delta":
 			// 处理 tool_use 的参数，直接取最后一个 tool_call
@@ -427,7 +518,7 @@ func (p *anthropicProvider) handleStreamEvent(se streamEvent, currentText *strin
 			Usage:      state.usage,
 
 		}, nil) {
-			return true, currentToolCalls
+			return true, currentToolCalls, nil
 		}
 		if logDir != "" {
 			go LogInteraction(logDir, "anthropic", &InteractionLog{
@@ -450,7 +541,7 @@ func (p *anthropicProvider) handleStreamEvent(se streamEvent, currentText *strin
 			StopReason: state.stopReason,
 			Usage:      state.usage,
 		}, nil)
-		return true, currentToolCalls
+		return true, currentToolCalls, nil
 	case "message_start":
 		if se.Message != nil {
 			// input_tokens 只在 message_start 里给出，先存下等 message_delta 补 output_tokens。
@@ -474,7 +565,7 @@ func (p *anthropicProvider) handleStreamEvent(se streamEvent, currentText *strin
 	default:
 		logger().Info("unknown anthropic event type", "type", se.Type)
 	}
-	return false, currentToolCalls
+	return false, currentToolCalls, nil
 }
 
 func (p *anthropicProvider) Generate(ctx context.Context, cfg *config, prompt string) (string, *Usage, error) {
