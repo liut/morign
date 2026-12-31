@@ -9,16 +9,15 @@ import (
 	"github.com/liut/morign/pkg/models/aigc"
 	"github.com/liut/morign/pkg/models/convo"
 	"github.com/liut/morign/pkg/services/llm"
-	"github.com/liut/morign/pkg/services/runner"
 )
 
-// NewHistoryStore 创建 runner.HistoryStore 的适配实现。
-func NewHistoryStore(sto Storage) runner.HistoryStore {
+// NewHistoryStore 创建历史持久化适配器（满足 api 侧 historyStore 面）。
+func NewHistoryStore(sto Storage) *historyAdapter {
 	return &historyAdapter{sto: sto}
 }
 
-// NewSessionStore 创建 runner.SessionStore 的适配实现。
-func NewSessionStore(sto Storage) runner.SessionStore {
+// NewSessionStore 创建会话状态适配器（满足 api 侧 sessionStore 面）。
+func NewSessionStore(sto Storage) *sessionAdapter {
 	return &sessionAdapter{sto: sto}
 }
 

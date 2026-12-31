@@ -17,9 +17,7 @@ import (
 	"github.com/liut/morign/pkg/services/channels"
 	"github.com/liut/morign/pkg/services/channels/feishu"
 	"github.com/liut/morign/pkg/services/channels/wecom"
-	"github.com/liut/morign/pkg/services/clients"
 	"github.com/liut/morign/pkg/services/llm"
-	"github.com/liut/morign/pkg/services/runner"
 	"github.com/liut/morign/pkg/services/stores"
 	"github.com/liut/morign/pkg/services/tools"
 	"github.com/liut/morign/pkg/settings"
@@ -31,7 +29,7 @@ type channelHandler struct {
 	llm      llm.Client
 	toolreg  *tools.Registry
 	toolExec *agent.ToolExecutor
-	rnr      *runner.Runner
+	rnr      *Runner
 	// chain 候选链状态持有者，与 Web 侧共享同一个实例：
 	// 冷却窗口与不可用标记在进程内必须一致。
 	chain *agent.ModelChain
@@ -54,7 +52,7 @@ func InitChannels(r chi.Router, preset *aigc.Preset, sto stores.Storage, llmClie
 		llm:      llmClient,
 		toolreg:  toolreg,
 		toolExec: newToolExecutor(toolreg, sto.Convo()),
-		rnr:      runner.New(stores.NewSessionStore(sto), stores.NewHistoryStore(sto)),
+		rnr:      newRunner(stores.NewSessionStore(sto), stores.NewHistoryStore(sto)),
 		chain:    chain,
 	}
 
@@ -140,7 +138,7 @@ func (chh *channelHandler) MessageHandler(p channel.Channel, msg *channel.Messag
 		ctx = ContextWithUser(ctx, user)
 		if token, err := stores.LoadTokenWithUser(ctx, user.StringID()); err == nil {
 			ctx = stores.OAuthContextWithToken(ctx, token)
-		} else if tok, exp, ferr := clients.IssueToken(ctx, user.StringID()); ferr == nil {
+		} else if tok, exp, ferr := IssueToken(ctx, user.StringID()); ferr == nil {
 			// Fallback: 从 aurora 获取 token 并缓存
 			ttl := time.Duration(exp) * time.Second
 			if ttl <= 0 {

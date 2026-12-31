@@ -1,4 +1,4 @@
-package runner
+package api
 
 import (
 	"context"
@@ -8,13 +8,12 @@ import (
 	"github.com/liut/morign/pkg/services/llm"
 )
 
-// SessionStore 会话级状态存储接口。
-type SessionStore interface {
+// 持久化侧的两个存储面，实现由 stores 提供（结构满足即可）。
+type sessionStore interface {
 	MergeDelta(ctx context.Context, sessionID string, delta map[string]any) error
 }
 
-// HistoryStore 对话历史持久化接口。
-type HistoryStore interface {
+type historyStore interface {
 	AppendEvent(ctx context.Context, sessionID string, event *llm.Event) error
 	// AppendRawMessage 追加一条原始消息记录。它不进配对历史，
 	// 用于承载「不该进上下文、但该留痕」的内容（如降级前的主模型半截回答）。
@@ -24,12 +23,11 @@ type HistoryStore interface {
 
 // Runner 统一持久化入口：历史追加、状态合并、用量记录。
 type Runner struct {
-	sessionStore SessionStore
-	historyStore HistoryStore
+	sessionStore sessionStore
+	historyStore historyStore
 }
 
-// New 创建 Runner。
-func New(sessionStore SessionStore, historyStore HistoryStore) *Runner {
+func newRunner(sessionStore sessionStore, historyStore historyStore) *Runner {
 	return &Runner{
 		sessionStore: sessionStore,
 		historyStore: historyStore,

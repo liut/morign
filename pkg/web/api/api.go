@@ -20,7 +20,6 @@ import (
 	"github.com/liut/morign/pkg/models/mcps"
 	"github.com/liut/morign/pkg/services/agent"
 	"github.com/liut/morign/pkg/services/llm"
-	"github.com/liut/morign/pkg/services/runner"
 	"github.com/liut/morign/pkg/services/stores"
 	"github.com/liut/morign/pkg/services/tools"
 	"github.com/liut/morign/pkg/settings"
@@ -52,7 +51,7 @@ type api struct {
 	preset   aigc.Preset
 	toolreg  *tools.Registry
 	toolExec *agent.ToolExecutor
-	rnr      *runner.Runner
+	rnr      *Runner
 	// chain 候选链状态持有者。Web 与所有频道共享同一个实例，
 	// 冷却窗口与不可用标记在进程内一致。
 	chain *agent.ModelChain
@@ -113,7 +112,7 @@ func newapi(sto stores.Storage) *api {
 		preset:   preset,
 		toolreg:  toolreg,
 		toolExec: newToolExecutor(toolreg, sto.Convo()),
-		rnr:      runner.New(stores.NewSessionStore(sto), stores.NewHistoryStore(sto)),
+		rnr:      newRunner(stores.NewSessionStore(sto), stores.NewHistoryStore(sto)),
 		chain:    buildModelChain(llmClient, settings.Current),
 	}
 }
