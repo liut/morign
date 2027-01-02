@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/liut/morign/pkg/models/aigc"
+	"github.com/liut/morign/pkg/services/i18n"
 	"github.com/liut/morign/pkg/services/llm"
 	"github.com/liut/morign/pkg/settings"
 	"github.com/liut/morign/pkg/utils/words"
@@ -148,7 +149,7 @@ func GetSummary(ctx context.Context, text, tpl string) (summary string, err erro
 		return
 	}
 
-	prompt := fmt.Sprintf(tpl, text)
+	prompt := fmt.Sprintf(languagePrefixed(ctx, tpl), text)
 	result, _, err := GetLLMSummarizeClient().Generate(ctx, prompt)
 	if err != nil {
 		logger().Info("summarize fail", "tpl", tpl, "text", text, "err", err)
@@ -170,6 +171,17 @@ func GetHistorySummary(ctx context.Context, history aigc.HistoryItems) (summary 
 	}
 	logger().Info("history summary ok", "history", aigc.HiLogged(history))
 	return
+}
+
+// languagePrefixed 给模板冠以输出语言指令。冠在前而非缀在后：这些模板以
+// "title:" / "summary:" 这类生成 cue 收尾，指令放最后会隔开 cue 与续写点。
+// en 与无语言码路径不注入（模型默认行为 / 无浏览器语言上下文）。
+func languagePrefixed(ctx context.Context, tpl string) string {
+	code, ok := i18n.CodeFromContext(ctx)
+	if !ok || code == i18n.CodeEn {
+		return tpl
+	}
+	return "Always respond in " + i18n.PromptName(code) + ".\n\n" + tpl
 }
 
 func GetTemplateForKeyword() string {

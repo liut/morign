@@ -11,6 +11,7 @@ import (
 	"github.com/liut/morign/pkg/models/aigc"
 	"github.com/liut/morign/pkg/models/skills"
 	"github.com/liut/morign/pkg/services/agent"
+	"github.com/liut/morign/pkg/services/i18n"
 	"github.com/liut/morign/pkg/services/llm"
 	"github.com/liut/morign/pkg/services/tools"
 )
@@ -144,6 +145,43 @@ func TestPromptPartsSessionConstantsAreTheOnlyPerUserDifference(t *testing.T) {
 	alice.SessionConstants, bob.SessionConstants = "", ""
 	if alice != bob {
 		t.Errorf("session constants must be the only per-user difference:\n%+v\n%+v", alice, bob)
+	}
+}
+
+// 语言指令只进 SessionConstants 尾部：前面的共享块必须与无语言请求逐字节一致。
+func TestPromptPartsCarriesRespondInInstruction(t *testing.T) {
+	sto := newFakePromptStore()
+	cs := &fakeConversation{id: "s1", channel: "wecom"}
+
+	plain := promptParts(userCtx("1001", "alice"), sto, allTools(), nil, cs)
+	zhCtx := i18n.ContextWithCode(userCtx("1001", "alice"), i18n.CodeChs)
+	twCtx := i18n.ContextWithCode(userCtx("1001", "alice"), i18n.CodeCht)
+	zh := promptParts(zhCtx, sto, allTools(), nil, cs)
+	tw := promptParts(twCtx, sto, allTools(), nil, cs)
+	// en 不注入（模型默认行为）
+	en := promptParts(i18n.ContextWithCode(userCtx("1001", "alice"), i18n.CodeEn), sto, allTools(), nil, cs)
+
+	if strings.Contains(plain.SessionConstants, "Respond in") {
+		t.Errorf("no language code must not inject: %q", plain.SessionConstants)
+	}
+	if en.SessionConstants != plain.SessionConstants {
+		t.Errorf("en must not inject: %q", en.SessionConstants)
+	}
+	if want := "Respond in Simplified Chinese"; !strings.Contains(zh.SessionConstants, want) {
+		t.Errorf("chs constants = %q, want %q", zh.SessionConstants, want)
+	}
+	if want := "Respond in Traditional Chinese"; !strings.Contains(tw.SessionConstants, want) {
+		t.Errorf("cht constants = %q, want %q", tw.SessionConstants, want)
+	}
+	// 指令排在全尾：系统消息以它收尾，用户名行在其前。
+	content := zh.StableMessage().Content
+	if !strings.HasSuffix(content, "question.") || !strings.Contains(content, "Current user: alice\nRespond in") {
+		t.Errorf("instruction must close the message after the user line: %q", content)
+	}
+	// 共享前缀不受语言影响。
+	zh.SessionConstants, plain.SessionConstants = "", ""
+	if zh != plain {
+		t.Errorf("language instruction leaked out of session constants:\n%+v\n%+v", zh, plain)
 	}
 }
 

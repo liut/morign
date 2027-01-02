@@ -123,6 +123,10 @@ type Config struct {
 	RerankRecallLimit int `envconfig:"RERANK_RECALL_LIMIT" default:"15"`
 	// 重排结果缓存 TTL（秒）
 	RerankCacheTTL int `envconfig:"RERANK_CACHE_TTL" default:"300"`
+
+	// 服务端默认语言（BCP47 tag）。无浏览器语言上下文的路径（worker、频道）
+	// 与请求语言不在支持列表时，文案与标题落这个语言。
+	I18nDefaultLang string `envconfig:"I18N_DEFAULT_LANG" default:"zh-Hans" desc:"service default language, BCP47 tag"`
 }
 
 type Provider struct {

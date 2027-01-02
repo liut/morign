@@ -292,6 +292,7 @@ HTTPS_PROXY=socks5://proxy.my-company.xyz:1081
 | `MORIGN_TURN_TIMEOUT` | 10m | Per-turn execution limit for async turns; overruns finalize as failed |
 | `MORIGN_TURN_CONCURRENCY` | 4 | Cross-session concurrency cap for async turns (same session is always serialized) |
 | `MORIGN_TURN_EVENT_RETENTION` | 168h | Retention for turn event logs of terminal turns, swept periodically |
+| `MORIGN_I18N_DEFAULT_LANG` | zh-Hans | Service default language (BCP47 tag) for user-facing texts, titles and answers when the request carries no usable browser language (async worker, channels) |
 
 Other switches (skills injection, memory tiers, OAuth, Sentry, ...) are listed by `./morign usage`.
 

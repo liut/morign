@@ -137,6 +137,10 @@ HTTP Request
 └────────┬────────┘
          │
     ┌────▼────────────────────────────┐
+    │  i18nMiddleware                 │ ← Accept-Language 归一语言码入 Context
+    └────┬────────────────────────────┘
+         │
+    ┌────▼────────────────────────────┐
     │  OAuthTokenMiddleware           │ ← 注入 OAuth Token 到 Context
     └────┬────────────────────────────┘
          │
@@ -157,7 +161,9 @@ HTTP Request
 
 ```mermaid
 flowchart LR
-    REQ[HTTP Request] --> OT[OAuthTokenMiddleware]
+    REQ[HTTP Request] --> I18N[i18nMiddleware]
+    I18N --> |"ctx = ContextWithCode(ctx, chs/en/cht)"| CTX0[Context: lang]
+    CTX0 --> OT[OAuthTokenMiddleware]
     OT --> |"ctx = WithToken(ctx, tok)"| CTX1[Context: token]
     CTX1 --> AM[AuthMw]
     AM --> |"验证 token → User"| CTX2[Context: token + User]

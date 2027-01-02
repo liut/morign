@@ -230,7 +230,7 @@ func (chh *channelHandler) handleStreamingReply(ctx context.Context, p channel.C
 		if err != nil {
 			slog.Error("channel: agent loop error", "err", err)
 			runErr = err
-			errStr := channelErrorText(failCode, err)
+			errStr := channelErrorText(failCode, err, langFrom(ctx))
 			if streamID != "" {
 				if finishErr := sr.FinishStream(ctx, msg.ReplyCtx, streamID, errStr); finishErr != nil {
 					slog.Warn("channel: finish stream after error failed, falling back to Reply", "err", finishErr)
@@ -355,7 +355,7 @@ func (chh *channelHandler) handleRegularReply(ctx context.Context, p channel.Cha
 	if err != nil {
 		slog.Error("channel: chat execution failed",
 			"channel", p.Name(), "error", err)
-		channelReplyError(p, msg, translateLLMErrorToUser(err))
+		channelReplyError(p, msg, translateLLMErrorToUser(err, langFrom(ctx)))
 		return
 	}
 
@@ -390,21 +390,22 @@ func channelReplyError(p channel.Channel, msg *channel.Message, errorText string
 // translateLLMErrorToUser 把模型调用错误转成用户可读文案。
 //
 // 按归一化类别码查表，不做字符串匹配：上游错误文案随供应商与版本变化，
-// 字符串匹配正是本特性要根除的判定方式。
-func translateLLMErrorToUser(err error) string {
+// 字符串匹配正是本特性要根除的判定方式。频道无浏览器语言上下文，
+// lang 来自 langFrom(ctx)，无值时落服务端默认。
+func translateLLMErrorToUser(err error, lang string) string {
 	if err == nil {
 		return ""
 	}
-	return llmErrorTextOf(err)
+	return llmErrorTextOf(err, lang)
 }
 
 // channelErrorText 取失败文案。终止通知带出的类别码优先：它区分了
 // 「所有候选都没成」与「不知道哪错了」。
-func channelErrorText(code string, err error) string {
+func channelErrorText(code string, err error, lang string) string {
 	if code != "" {
-		return llmErrorText(code)
+		return llmErrorText(code, lang)
 	}
-	return translateLLMErrorToUser(err)
+	return translateLLMErrorToUser(err, lang)
 }
 
 // channelNoticeText 频道侧的通知文案：一句简短提示。

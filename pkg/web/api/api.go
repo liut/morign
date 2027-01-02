@@ -19,6 +19,7 @@ import (
 	"github.com/liut/morign/pkg/models/aigc"
 	"github.com/liut/morign/pkg/models/mcps"
 	"github.com/liut/morign/pkg/services/agent"
+	"github.com/liut/morign/pkg/services/i18n"
 	"github.com/liut/morign/pkg/services/llm"
 	"github.com/liut/morign/pkg/services/stores"
 	"github.com/liut/morign/pkg/services/tools"
@@ -289,6 +290,7 @@ func (a *api) Strap(router chi.Router) {
 	)
 
 	router.Route(settings.Current.APIPrefix, func(r chi.Router) {
+		r.Use(i18nMiddleware)            // 请求语言一次解析入 ctx
 		r.Use(OAuthTokenMiddleware(nil)) // OAuth token 注入 context
 
 		r.Get("/ping", ping)
@@ -318,6 +320,15 @@ func (a *api) Strap(router chi.Router) {
 		logger().Warn("init channels failed", "err", err)
 	}
 
+}
+
+// i18nMiddleware 把请求归一语言码写入 ctx，供文案取串、prompt 与标题
+// 语言指令使用；每请求解析一次，下游不再接触 *http.Request。
+func i18nMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		code := i18n.Lookup(r)
+		next.ServeHTTP(w, r.WithContext(i18n.ContextWithCode(r.Context(), code)))
+	})
 }
 
 func (a *api) authPerm(permID string) func(next http.Handler) http.Handler {
@@ -388,7 +399,7 @@ func apiFailLLM(w http.ResponseWriter, r *http.Request, status int, err error) {
 	render.JSON(w, r, render.M{
 		"status":  status,
 		"code":    code,
-		"message": llmErrorText(code),
+		"message": llmErrorText(code, langFrom(r.Context())),
 	})
 }
 

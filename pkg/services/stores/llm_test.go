@@ -1,9 +1,12 @@
 package stores
 
 import (
+	"context"
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/liut/morign/pkg/services/i18n"
 	"github.com/liut/morign/pkg/services/llm"
 	"github.com/liut/morign/pkg/settings"
 )
@@ -53,5 +56,26 @@ func TestNewFallbackCandidatesSkipsFailedSlot(t *testing.T) {
 	}
 	if candidates[0].Model != "m1" || candidates[1].Model != "m3" {
 		t.Errorf("candidates = %q / %q, want m1 / m3", candidates[0].Model, candidates[1].Model)
+	}
+}
+
+// 标题/关键词模板的语言指令：非 en 冠在模板前（保住 "title:" 生成 cue），
+// en 与无语言码原样返回。
+func TestLanguagePrefixed(t *testing.T) {
+	tpl := "Generate a title.%s\n\n%s\n\ntitle:"
+
+	got := languagePrefixed(i18n.ContextWithCode(context.Background(), i18n.CodeChs), tpl)
+	if !strings.HasPrefix(got, "Always respond in Simplified Chinese.\n\n") || !strings.HasSuffix(got, tpl) {
+		t.Errorf("chs prefix wrong: %q", got)
+	}
+	got = languagePrefixed(i18n.ContextWithCode(context.Background(), i18n.CodeCht), tpl)
+	if !strings.HasPrefix(got, "Always respond in Traditional Chinese.") {
+		t.Errorf("cht prefix wrong: %q", got)
+	}
+	if got := languagePrefixed(i18n.ContextWithCode(context.Background(), i18n.CodeEn), tpl); got != tpl {
+		t.Errorf("en must pass through: %q", got)
+	}
+	if got := languagePrefixed(context.Background(), tpl); got != tpl {
+		t.Errorf("no code must pass through: %q", got)
 	}
 }

@@ -290,6 +290,7 @@ HTTPS_PROXY=socks5://proxy.my-company.xyz:1081
 | `MORIGN_TURN_TIMEOUT` | 10m | 异步轮次单轮执行上限，超时按失败收口 |
 | `MORIGN_TURN_CONCURRENCY` | 4 | 异步轮次跨会话并发上限（同会话始终串行） |
 | `MORIGN_TURN_EVENT_RETENTION` | 168h | 终态轮次事件日志保留期，按期清扫 |
+| `MORIGN_I18N_DEFAULT_LANG` | zh-Hans | 服务端默认语言（BCP47 tag）；请求没有可用浏览器语言时（异步 worker、频道），文案、标题与回答按该语言输出 |
 
 其他开关（skill 注入、记忆分层、OAuth、Sentry 等）可用 `./morign usage` 查看。
 

@@ -2,9 +2,11 @@ package api
 
 import (
 	"context"
+	"strings"
 
 	"github.com/liut/morign/pkg/models/aigc"
 	"github.com/liut/morign/pkg/services/agent"
+	"github.com/liut/morign/pkg/services/i18n"
 	"github.com/liut/morign/pkg/services/llm"
 	"github.com/liut/morign/pkg/services/stores"
 	"github.com/liut/morign/pkg/services/tools"
@@ -59,6 +61,17 @@ func promptParts(ctx context.Context, sto promptStore, toolNames map[string]bool
 // last keeps a new conversation or another user from invalidating the shared
 // prefix ahead of it.
 func sessionConstants(ctx context.Context) string {
+	lines := make([]string, 0, 2)
+	if line := currentUserLine(ctx); line != "" {
+		lines = append(lines, line)
+	}
+	if line := respondInLine(ctx); line != "" {
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func currentUserLine(ctx context.Context) string {
 	user, ok := stores.UserFromContext(ctx)
 	if !ok {
 		return ""
@@ -71,6 +84,18 @@ func sessionConstants(ctx context.Context) string {
 		return ""
 	}
 	return "Current user: " + name
+}
+
+// respondInLine pins the answer language to the request's browser language.
+// en 与无语言码路径（worker、频道）不注入：前者是模型默认行为，后者没有
+// 浏览器语言上下文。语言在会话生命周期内恒定，故随 SessionConstants 渲染，
+// 不触碰其前面的共享前缀。
+func respondInLine(ctx context.Context) string {
+	code, ok := i18n.CodeFromContext(ctx)
+	if !ok || code == i18n.CodeEn {
+		return ""
+	}
+	return "Respond in " + i18n.PromptName(code) + " regardless of the language of the question."
 }
 
 // prepareSystemMessage resolves tool definitions and renders the stable system

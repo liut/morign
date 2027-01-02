@@ -99,7 +99,7 @@ func TestFallbackFlowTruncatesPartialAndNotifies(t *testing.T) {
 			a, _, p := applyNotice(answer, "", event.Notice)
 			answer, partial = a, p
 			chunk++
-			if !writeModelFallback(&buf, string(rune('0'+chunk)), event.Notice) {
+			if !writeModelFallback(&buf, string(rune('0'+chunk)), event.Notice, "") {
 				t.Fatal("writeModelFallback failed")
 			}
 			continue

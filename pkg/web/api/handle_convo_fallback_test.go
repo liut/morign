@@ -27,7 +27,7 @@ func TestWriteModelFallbackPayload(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if !writeModelFallback(&buf, "1", notice) {
+	if !writeModelFallback(&buf, "1", notice, "") {
 		t.Fatal("writeModelFallback failed")
 	}
 
@@ -61,7 +61,7 @@ func TestWriteModelFallbackPayload(t *testing.T) {
 			t.Errorf("modelFallback[%s] = %v, want %v", key, mf[key], value)
 		}
 	}
-	if mf["message"] != llmErrorText(string(llm.CategoryQuotaExhausted)) {
+	if mf["message"] != llmErrorText(string(llm.CategoryQuotaExhausted), "") {
 		t.Errorf("modelFallback.message = %v, want table text", mf["message"])
 	}
 }
@@ -71,11 +71,11 @@ func TestModelFallbackReasonIsCategoryCode(t *testing.T) {
 	quota := modelFallbackForJSON(&llm.ModelNotice{
 		Kind:   llm.NoticeKindSwitched,
 		Reason: string(llm.CategoryQuotaExhausted),
-	})
+	}, "")
 	rate := modelFallbackForJSON(&llm.ModelNotice{
 		Kind:   llm.NoticeKindSwitched,
 		Reason: string(llm.CategoryRateLimited),
-	})
+	}, "")
 
 	if quota.Reason == rate.Reason {
 		t.Errorf("quota and rate must have different reason codes, both %q", quota.Reason)
@@ -87,7 +87,7 @@ func TestModelFallbackReasonIsCategoryCode(t *testing.T) {
 
 // 恢复通知与冷却期内的备用服务各有自己的 kind。
 func TestModelFallbackKinds(t *testing.T) {
-	restored := modelFallbackForJSON(&llm.ModelNotice{Kind: llm.NoticeKindRestored})
+	restored := modelFallbackForJSON(&llm.ModelNotice{Kind: llm.NoticeKindRestored}, "")
 	if restored.Kind != llm.NoticeKindRestored {
 		t.Errorf("kind = %q, want %q", restored.Kind, llm.NoticeKindRestored)
 	}
@@ -95,7 +95,7 @@ func TestModelFallbackKinds(t *testing.T) {
 		t.Error("restored notice must carry a readable message")
 	}
 
-	served := modelFallbackForJSON(&llm.ModelNotice{Kind: llm.NoticeKindServedByFallback})
+	served := modelFallbackForJSON(&llm.ModelNotice{Kind: llm.NoticeKindServedByFallback}, "")
 	if served.Kind != llm.NoticeKindServedByFallback {
 		t.Errorf("kind = %q, want %q", served.Kind, llm.NoticeKindServedByFallback)
 	}
@@ -104,7 +104,7 @@ func TestModelFallbackKinds(t *testing.T) {
 // 失败反馈：带 code 与 message，且链耗尽单列一个码。
 func TestWriteChatErrorPayload(t *testing.T) {
 	var buf bytes.Buffer
-	if !writeChatError(&buf, "1", llm.ChainExhaustedCode) {
+	if !writeChatError(&buf, "1", llm.ChainExhaustedCode, "") {
 		t.Fatal("writeChatError failed")
 	}
 
@@ -123,7 +123,7 @@ func TestWriteChatErrorPayload(t *testing.T) {
 	if e["code"] != llm.ChainExhaustedCode {
 		t.Errorf("error.code = %v, want %q", e["code"], llm.ChainExhaustedCode)
 	}
-	if e["message"] != llmErrorText(llm.ChainExhaustedCode) {
+	if e["message"] != llmErrorText(llm.ChainExhaustedCode, "") {
 		t.Errorf("error.message = %v, want table text", e["message"])
 	}
 }
@@ -173,7 +173,7 @@ func TestModelFallbackOmitsPartialText(t *testing.T) {
 		PartialDelta: "半截内容",
 	}
 	var buf bytes.Buffer
-	if !writeModelFallback(&buf, "1", notice) {
+	if !writeModelFallback(&buf, "1", notice, "") {
 		t.Fatal("writeModelFallback failed")
 	}
 	if strings.Contains(buf.String(), "半截内容") {
@@ -195,9 +195,9 @@ func TestLLMErrorTextByCategory(t *testing.T) {
 		Err:        errors.New("insufficient_quota: 上游换了说法"),
 	}
 
-	text := translateLLMErrorToUser(quota)
-	if text != translateLLMErrorToUser(quota2) {
-		t.Errorf("text must not depend on upstream wording: %q vs %q", text, translateLLMErrorToUser(quota2))
+	text := translateLLMErrorToUser(quota, "")
+	if text != translateLLMErrorToUser(quota2, "") {
+		t.Errorf("text must not depend on upstream wording: %q vs %q", text, translateLLMErrorToUser(quota2, ""))
 	}
 	if !strings.Contains(text, "额度") {
 		t.Errorf("quota text = %q, want a quota wording", text)
@@ -210,14 +210,14 @@ func TestTranslateLLMErrorToUserByCategory(t *testing.T) {
 		category llm.ErrorCategory
 		want     string
 	}{
-		{llm.CategoryRateLimited, llmErrorText(string(llm.CategoryRateLimited))},
-		{llm.CategoryQuotaExhausted, llmErrorText(string(llm.CategoryQuotaExhausted))},
-		{llm.CategoryAuthFailed, llmErrorText(string(llm.CategoryAuthFailed))},
-		{llm.CategoryUnknown, llmErrorText(string(llm.CategoryUnknown))},
+		{llm.CategoryRateLimited, llmErrorText(string(llm.CategoryRateLimited), "")},
+		{llm.CategoryQuotaExhausted, llmErrorText(string(llm.CategoryQuotaExhausted), "")},
+		{llm.CategoryAuthFailed, llmErrorText(string(llm.CategoryAuthFailed), "")},
+		{llm.CategoryUnknown, llmErrorText(string(llm.CategoryUnknown), "")},
 	}
 	for _, c := range cases {
 		err := &llm.UpstreamError{Provider: "openai", Category: c.category}
-		if got := translateLLMErrorToUser(err); got != c.want {
+		if got := translateLLMErrorToUser(err, ""); got != c.want {
 			t.Errorf("category %q text = %q, want %q", c.category, got, c.want)
 		}
 	}

@@ -212,7 +212,7 @@ func (a *api) postChat(w http.ResponseWriter, r *http.Request) {
 	cm.Text = answer
 	// 降级通知下发：响应体是这条链路的下发通道。
 	if len(notices) > 0 {
-		cm.ModelFallback = modelFallbackForJSON(notices[len(notices)-1])
+		cm.ModelFallback = modelFallbackForJSON(notices[len(notices)-1], langFrom(ctx))
 	}
 	render.JSON(w, r, &cm)
 }
@@ -464,16 +464,16 @@ func applyNotice(answer, think string, notice *llm.ModelNotice) (string, string,
 }
 
 // writeModelFallback 把降级通知写成一条 SSE 消息。
-func writeModelFallback(w io.Writer, id string, notice *llm.ModelNotice) bool {
+func writeModelFallback(w io.Writer, id string, notice *llm.ModelNotice, lang string) bool {
 	var cm ChatMessage
-	cm.ModelFallback = modelFallbackForJSON(notice)
+	cm.ModelFallback = modelFallbackForJSON(notice, lang)
 	return writeEvent(w, id, &cm)
 }
 
 // writeChatError 把失败反馈写成一条 SSE 消息。
-func writeChatError(w io.Writer, id string, code string) bool {
+func writeChatError(w io.Writer, id string, code string, lang string) bool {
 	var cm ChatMessage
-	cm.Error = chatErrorForJSON(code)
+	cm.Error = chatErrorForJSON(code, lang)
 	return writeEvent(w, id, &cm)
 }
 

@@ -59,7 +59,7 @@ func (a *api) consumeTurn(ctx context.Context, loop *agent.AgentLoop, ccr *chatR
 			}
 			chunkIdx++
 			var cm ChatMessage
-			cm.ModelFallback = modelFallbackForJSON(notice)
+			cm.ModelFallback = modelFallbackForJSON(notice, langFrom(ctx))
 			write(&cm)
 			continue
 		}
@@ -170,7 +170,7 @@ func (a *api) consumeTurn(ctx context.Context, loop *agent.AgentLoop, ccr *chatR
 			outcome.failCode = llmErrorCode(outcome.runErr)
 		}
 		var cm ChatMessage
-		cm.Error = chatErrorForJSON(outcome.failCode)
+		cm.Error = chatErrorForJSON(outcome.failCode, langFrom(ctx))
 		write(&cm)
 	}
 
