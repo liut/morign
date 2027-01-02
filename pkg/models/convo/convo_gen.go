@@ -486,6 +486,8 @@ type ChatTurnBasic struct {
 	OwnerID oid.OID `bson:"owner_id" bun:"owner_id,notnull,type:bigint" extensions:"x-order=F" json:"ownerId" pg:"owner_id,notnull,type:bigint" swaggertype:"string"`
 	// 最终结果
 	Result string `bson:"result" bun:",notnull,type:text" extensions:"x-order=G" form:"result" json:"result" pg:",notnull,type:text"`
+	// 提交请求快照（worker 领取时据此重跑 prepareChatRequest）
+	Request TurnRequest `bson:"request" bun:",notnull,type:jsonb,default:'{}'" extensions:"x-order=H" json:"request,omitempty" pg:",notnull,type:jsonb,default:'{}'"`
 	// for meta update
 	MetaDiff *comm.MetaDiff `bson:"-" bun:"-" json:"metaUp,omitempty" pg:"-" swaggerignore:"true"`
 } // @name convoChatTurnBasic
@@ -538,6 +540,8 @@ type ChatTurnSet struct {
 	OwnerID *string `extensions:"x-order=F" json:"ownerId"`
 	// 最终结果
 	Result *string `extensions:"x-order=G" json:"result"`
+	// 提交请求快照（worker 领取时据此重跑 prepareChatRequest）
+	Request *TurnRequest `extensions:"x-order=H" json:"request,omitempty"`
 	// for meta update
 	MetaDiff *comm.MetaDiff `json:"metaUp,omitempty" swaggerignore:"true"`
 } // @name convoChatTurnSet
@@ -575,6 +579,10 @@ func (z *ChatTurn) SetWith(o ChatTurnSet) {
 		z.LogChangeValue("result", z.Result, o.Result)
 		z.Result = *o.Result
 	}
+	if o.Request != nil {
+		z.LogChangeValue("request", z.Request, o.Request)
+		z.Request = *o.Request
+	}
 	if o.MetaDiff != nil && z.MetaUp(o.MetaDiff) {
 		z.SetChange("meta")
 	}
@@ -584,6 +592,102 @@ func (in *ChatTurnBasic) MetaAddKVs(args ...any) *ChatTurnBasic {
 	return in
 }
 func (in *ChatTurnSet) MetaAddKVs(args ...any) *ChatTurnSet {
+	in.MetaDiff = comm.MetaDiffAddKVs(in.MetaDiff, args...)
+	return in
+}
+
+// consts of TurnEvent 轮次事件日志（流式输出的持久化，按
+const (
+	TurnEventTable = "convo_turn_event"
+	TurnEventAlias = "tev"
+	TurnEventLabel = "turnEvent"
+	TurnEventTypID = "convoTurnEvent"
+)
+
+// TurnEvent 轮次事件日志（流式输出的持久化，按 seq 回放）
+type TurnEvent struct {
+	comm.BaseModel `bun:"table:convo_turn_event,alias:tev" json:"-"`
+
+	comm.DefaultModel
+
+	TurnEventBasic
+
+	comm.MetaField
+} // @name convoTurnEvent
+
+type TurnEventBasic struct {
+	// 轮次编号
+	TurnID oid.OID `bson:"turnId" bun:",notnull,type:bigint,unique:uk_turn_event_seq" extensions:"x-order=A" json:"turnId" pg:",notnull,type:bigint,unique:uk_turn_event_seq" swaggertype:"string"`
+	// 轮内序号
+	Seq int `bson:"seq" bun:",notnull,type:int,unique:uk_turn_event_seq" extensions:"x-order=B" form:"seq" json:"seq" pg:",notnull,type:int,unique:uk_turn_event_seq"`
+	// 事件报文（ChatMessage JSON）
+	Data ChatMessage `bson:"data" bun:",notnull,type:jsonb,default:'{}'" extensions:"x-order=C" json:"data" pg:",notnull,type:jsonb,default:'{}'"`
+	// for meta update
+	MetaDiff *comm.MetaDiff `bson:"-" bun:"-" json:"metaUp,omitempty" pg:"-" swaggerignore:"true"`
+} // @name convoTurnEventBasic
+
+type TurnEvents []TurnEvent
+
+// Creating function call to it's inner fields defined hooks
+func (z *TurnEvent) Creating() error {
+	if z.IsZeroID() {
+		z.SetID(oid.NewID(oid.OtEvent))
+	}
+
+	return z.DefaultModel.Creating()
+}
+func NewTurnEventWithBasic(in TurnEventBasic) *TurnEvent {
+	obj := &TurnEvent{
+		TurnEventBasic: in,
+	}
+	_ = obj.MetaUp(in.MetaDiff)
+	return obj
+}
+func NewTurnEventWithID(id any) *TurnEvent {
+	obj := new(TurnEvent)
+	_ = obj.SetID(id)
+	return obj
+}
+func (_ *TurnEvent) IdentityLabel() string { return TurnEventLabel }
+func (_ *TurnEvent) IdentityModel() string { return TurnEventTypID }
+func (_ *TurnEvent) IdentityTable() string { return TurnEventTable }
+func (_ *TurnEvent) IdentityAlias() string { return TurnEventAlias }
+
+type TurnEventSet struct {
+	// 轮次编号
+	TurnID *string `extensions:"x-order=A" json:"turnId"`
+	// 轮内序号
+	Seq *int `extensions:"x-order=B" json:"seq"`
+	// 事件报文（ChatMessage JSON）
+	Data *ChatMessage `extensions:"x-order=C" json:"data"`
+	// for meta update
+	MetaDiff *comm.MetaDiff `json:"metaUp,omitempty" swaggerignore:"true"`
+} // @name convoTurnEventSet
+
+func (z *TurnEvent) SetWith(o TurnEventSet) {
+	if o.TurnID != nil {
+		if id := oid.Cast(*o.TurnID); z.TurnID != id {
+			z.LogChangeValue("turn_id", z.TurnID, id)
+			z.TurnID = id
+		}
+	}
+	if o.Seq != nil && z.Seq != *o.Seq {
+		z.LogChangeValue("seq", z.Seq, o.Seq)
+		z.Seq = *o.Seq
+	}
+	if o.Data != nil {
+		z.LogChangeValue("data", z.Data, o.Data)
+		z.Data = *o.Data
+	}
+	if o.MetaDiff != nil && z.MetaUp(o.MetaDiff) {
+		z.SetChange("meta")
+	}
+}
+func (in *TurnEventBasic) MetaAddKVs(args ...any) *TurnEventBasic {
+	in.MetaDiff = comm.MetaDiffAddKVs(in.MetaDiff, args...)
+	return in
+}
+func (in *TurnEventSet) MetaAddKVs(args ...any) *TurnEventSet {
 	in.MetaDiff = comm.MetaDiffAddKVs(in.MetaDiff, args...)
 	return in
 }

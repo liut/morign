@@ -100,7 +100,7 @@ func TestAcquireTurnFirstRequestProceeds(t *testing.T) {
 	sto := newFakeTurnStore()
 	owner := oid.NewID(oid.OtEvent)
 
-	gate, err := acquireTurn(context.Background(), sto, testTurnBasic("wecom:m1"), owner)
+	gate, err := acquireTurn(context.Background(), sto, testTurnBasic("wecom:m1"), owner, false)
 	if err != nil {
 		t.Fatalf("acquireTurn() error = %v", err)
 	}
@@ -130,7 +130,7 @@ func TestAcquireTurnDuplicateSucceededReplays(t *testing.T) {
 		Result:         "已完成的答案",
 	})
 
-	gate, err := acquireTurn(context.Background(), sto, in, owner)
+	gate, err := acquireTurn(context.Background(), sto, in, owner, false)
 	if err != nil {
 		t.Fatalf("acquireTurn() error = %v", err)
 	}
@@ -160,7 +160,7 @@ func TestAcquireTurnDuplicateRunningSkips(t *testing.T) {
 		OwnerID:        owner,
 	})
 
-	gate, err := acquireTurn(context.Background(), sto, in, owner)
+	gate, err := acquireTurn(context.Background(), sto, in, owner, false)
 	if err != nil {
 		t.Fatalf("acquireTurn() error = %v", err)
 	}
@@ -181,7 +181,7 @@ func TestAcquireTurnDuplicateInterruptedSkips(t *testing.T) {
 		OwnerID:        owner,
 	})
 
-	gate, err := acquireTurn(context.Background(), sto, in, owner)
+	gate, err := acquireTurn(context.Background(), sto, in, owner, false)
 	if err != nil {
 		t.Fatalf("acquireTurn() error = %v", err)
 	}
@@ -202,7 +202,7 @@ func TestAcquireTurnDuplicateFailedReruns(t *testing.T) {
 		OwnerID:        owner,
 	})
 
-	gate, err := acquireTurn(context.Background(), sto, in, owner)
+	gate, err := acquireTurn(context.Background(), sto, in, owner, false)
 	if err != nil {
 		t.Fatalf("acquireTurn() error = %v", err)
 	}
@@ -231,7 +231,7 @@ func TestAcquireTurnDigestConflictRejected(t *testing.T) {
 		Result:         "旧答案",
 	})
 
-	_, err := acquireTurn(context.Background(), sto, in, owner)
+	_, err := acquireTurn(context.Background(), sto, in, owner, false)
 	if !errors.Is(err, ErrTurnConflict) {
 		t.Errorf("err = %v, want ErrTurnConflict", err)
 	}
@@ -250,15 +250,74 @@ func TestAcquireTurnOtherOwnerGetsNoResult(t *testing.T) {
 		Result:         "别人的答案",
 	})
 
-	gate, err := acquireTurn(context.Background(), sto, in, owner)
+	gate, err := acquireTurn(context.Background(), sto, in, owner, false)
 	if err != nil {
 		t.Fatalf("acquireTurn() error = %v", err)
 	}
 	if gate.Replay {
 		t.Error("gate.Replay = true, want false for another owner")
 	}
+	if !gate.Denied {
+		t.Error("gate.Denied = false, want true: turnId must not be handed to a non-owner")
+	}
 	if gate.Cached != "" {
 		t.Errorf("cached = %q, want empty", gate.Cached)
+	}
+}
+
+func TestAcquireTurnAsyncCreateKeepsQueued(t *testing.T) {
+	sto := newFakeTurnStore()
+	owner := oid.NewID(oid.OtEvent)
+	in := testTurnBasic("web:k1")
+	in.OwnerID = owner
+
+	gate, err := acquireTurn(context.Background(), sto, in, owner, true)
+	if err != nil {
+		t.Fatalf("acquireTurn() error = %v", err)
+	}
+	if !gate.Proceed || gate.Replay {
+		t.Errorf("gate = %+v, want proceed without replay", gate)
+	}
+	// 执行权翻转归 worker：提交路径不得把轮次直接置 running。
+	if upd, ok := sto.lastUpdate(); ok {
+		t.Errorf("status update = %+v, want none (queued must survive submit)", upd)
+	}
+	sto.mu.Lock()
+	turn := sto.byID[gate.ID]
+	sto.mu.Unlock()
+	if turn.Status != convo.TurnStatusQueued {
+		t.Errorf("turn status = %v, want queued", turn.Status)
+	}
+}
+
+func TestAcquireTurnAsyncFailedRerunCreatesNewTurn(t *testing.T) {
+	sto := newFakeTurnStore()
+	owner := oid.NewID(oid.OtEvent)
+	in := testTurnBasic("web:k1")
+	in.OwnerID = owner
+	seeded := sto.seed(convo.ChatTurnBasic{
+		IdempotencyKey: in.IdempotencyKey,
+		Status:         convo.TurnStatusFailed,
+		RequestDigest:  in.RequestDigest,
+		OwnerID:        owner,
+	})
+
+	gate, err := acquireTurn(context.Background(), sto, in, owner, true)
+	if err != nil {
+		t.Fatalf("acquireTurn() error = %v", err)
+	}
+	if !gate.Proceed || gate.Replay {
+		t.Errorf("gate = %+v, want proceed", gate)
+	}
+	// 重跑是新一轮次：事件日志的唯一键 (turnID,seq) 决定了不能续写旧轮次。
+	if gate.ID == seeded {
+		t.Error("rerun must create a new turn instead of reusing the failed one")
+	}
+	if sto.creates != 2 {
+		t.Errorf("creates = %d, want 2", sto.creates)
+	}
+	if upd, ok := sto.lastUpdate(); ok {
+		t.Errorf("status update = %+v, want none", upd)
 	}
 }
 
@@ -275,7 +334,7 @@ func TestAcquireTurnUnknownStatusErrors(t *testing.T) {
 	})
 
 	// 未知状态必须报错：静默占住幂等键会让用户永远拿不到答案。
-	gate, err := acquireTurn(context.Background(), sto, in, owner)
+	gate, err := acquireTurn(context.Background(), sto, in, owner, false)
 	if err == nil {
 		t.Fatalf("acquireTurn() error = nil, want unknown status error (gate = %+v)", gate)
 	}
@@ -360,8 +419,8 @@ func TestWebTurnKeyRetryGetsFreshKey(t *testing.T) {
 	owner := oid.NewID(oid.OtEvent)
 	param := &ChatRequest{Prompt: "同样的问题", ConversationID: "cs1"}
 
-	key1, digest1 := webTurnKey(owner, param, false)
-	key2, digest2 := webTurnKey(owner, param, false)
+	key1, digest1 := webTurnKey(owner, "cs1", param, false)
+	key2, digest2 := webTurnKey(owner, "cs1", param, false)
 	if key1 != key2 {
 		t.Errorf("key = %q vs %q, want stable", key1, key2)
 	}
@@ -369,7 +428,7 @@ func TestWebTurnKeyRetryGetsFreshKey(t *testing.T) {
 		t.Errorf("digest = %q vs %q, want stable", digest1, digest2)
 	}
 
-	retryKey, retryDigest := webTurnKey(owner, param, true)
+	retryKey, retryDigest := webTurnKey(owner, "cs1", param, true)
 	if retryKey == key1 {
 		t.Error("retry must not reuse the idempotency key")
 	}
@@ -381,8 +440,8 @@ func TestWebTurnKeyRetryGetsFreshKey(t *testing.T) {
 func TestWebTurnKeySeparatesOwners(t *testing.T) {
 	param := &ChatRequest{Prompt: "同样的问题", ConversationID: "cs1"}
 
-	ka, _ := webTurnKey(oid.NewID(oid.OtEvent), param, false)
-	kb, _ := webTurnKey(oid.NewID(oid.OtEvent), param, false)
+	ka, _ := webTurnKey(oid.NewID(oid.OtEvent), "cs1", param, false)
+	kb, _ := webTurnKey(oid.NewID(oid.OtEvent), "cs1", param, false)
 	if ka == kb {
 		t.Error("different owners must not share an idempotency key")
 	}

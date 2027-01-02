@@ -349,6 +349,9 @@ func TestAgentLoopRun_MaxLoopExceeded(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected an error for maxLoop exceeded, got nil")
 	}
+	if !errors.Is(err, ErrMaxIterations) {
+		t.Errorf("err = %v, want wraps ErrMaxIterations", err)
+	}
 
 	t.Logf("maxLoop error: %v", err)
 	t.Logf("events collected: %d", len(events))

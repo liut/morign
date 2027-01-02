@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 
+	"github.com/liut/morign/pkg/services/agent"
 	"github.com/liut/morign/pkg/services/llm"
 )
 
@@ -25,6 +26,7 @@ var llmErrorTexts = map[string]string{
 	string(llm.CategoryCanceled):              "请求已取消",
 	string(llm.CategoryUnknown):               "抱歉，发生了错误，请稍后重试",
 	llm.ChainExhaustedCode:                    "AI 服务暂不可用，请稍后重试",
+	agent.MaxIterationsCode:                   "任务过于复杂，来回多轮仍未完成，已停止；请简化问题或拆成小步重试",
 }
 
 // llmErrorCode 取错误的归一化类别码。链路级失败单列，不混进类别码。
@@ -34,6 +36,9 @@ func llmErrorCode(err error) string {
 	}
 	if errors.Is(err, llm.ErrChainExhausted) {
 		return llm.ChainExhaustedCode
+	}
+	if errors.Is(err, agent.ErrMaxIterations) {
+		return agent.MaxIterationsCode
 	}
 	category, _ := llm.Classify(err)
 	return string(category)

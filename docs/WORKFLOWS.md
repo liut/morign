@@ -18,6 +18,8 @@ graph LR
 
 ## 1. Web Chat 完整流程
 
+> 下述为旧同步路径（保留不变）。新的异步路径见 1A；两条路径共享同一个事件内核 `consumeTurn`，事件语义只有一份实现。
+
 ```mermaid
 sequenceDiagram
     participant Client as 客户端
@@ -91,6 +93,47 @@ sequenceDiagram
         API->>Client: JSON {text}
     end
 ```
+
+## 1A. Web Chat 异步轮次流程（提交与消费分离）
+
+```mermaid
+sequenceDiagram
+    participant C as 客户端
+    participant W as web/api
+    participant Q as PG(convo_chat_turn + convo_turn_event)
+    participant T as turns.Worker
+
+    C->>W: POST /api/turns
+    W->>W: prepareChatRequest + acquireChatTurn(async)
+    W->>Q: CreateTurn(queued, 含 Request 快照)
+    W-->>C: 202 {turnId, csid}
+
+    C->>W: GET /api/turns/{tid}/events?after=0
+    W->>T: 先订阅 hub
+    W->>Q: 分页回放事件
+    W-->>C: SSE id=1..n（先回放后实时，seq 去重）
+
+    T->>Q: ClaimNextTurn（SKIP LOCKED，同会话互斥）
+    T->>T: 按 OwnerID 重建身份(User+token) → 凭快照重跑 prepareChatRequest
+    T->>T: consumeTurn（与旧路径同一内核）
+    T->>Q: 事件批量落库（终态前强制 flush）
+    T--)W: hub 实时广播
+    W-->>C: SSE id=n+1..
+    T->>Q: finishTurn（succeeded/failed/cancelled/interrupted）
+    T--)W: hub 关闭
+    W->>Q: 终态尾读补尾；缺 done 则合成
+    W-->>C: done + [DONE]
+
+    Note over C,W: 断线只退订；重进经 GET /api/conversation/{csid}/turns(?since=轮次id) 发现并续传
+    C->>W: POST /api/turns/{tid}/cancel
+    W->>Q: queued 条件更新 / 运行中经注册表取消
+```
+
+要点：
+- 提交不开始执行；queued 的执行权翻转只属于 worker 的原子领取。
+- 同会话严格串行、跨会话可并发；执行中不抢占新提问（排队 FIFO）；停止是显式指令。
+- 事件日志是唯一事实源：直播走 hub、续传走日志回放，二者按 seq 去重；崩溃窗口丢的只是尾部事件（终答在原始记录，轮次标 interrupted）。
+- worker 执行前按轮次归属重建请求者身份（工具集过滤、per-user MCP 头、记录归属）。
 
 ## 2. Platform Channel 消息流程
 

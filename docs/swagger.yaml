@@ -415,6 +415,40 @@ paths:
           description: 服务端错误
           schema:
             $ref: '#/definitions/api.Failure'
+  /api/conversation/{csid}/turns:
+    get:
+      produces:
+        - application/json
+      tags:
+        - 聊天
+      summary: 会话轮次（默认未结束的；带 since 时含游标后的终态）
+      parameters:
+        - type: string
+          description: 登录票据凭证
+          name: token
+          in: header
+        - type: string
+          description: 会话ID
+          name: csid
+          in: path
+          required: true
+        - type: string
+          description: 轮次游标：返回晚于该轮次的全部非取消轮次（含终态）
+          name: since
+          in: query
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/api.Done'
+        "401":
+          description: 未登录
+          schema:
+            $ref: '#/definitions/api.Failure'
+        "403":
+          description: 他人会话
+          schema:
+            $ref: '#/definitions/api.Failure'
   /api/convo/memories:
     get:
       consumes:
@@ -2891,6 +2925,119 @@ paths:
                     type: array
                     items:
                       $ref: '#/definitions/mcps.ToolDescriptor'
+  /api/turns:
+    post:
+      consumes:
+        - application/json
+      produces:
+        - application/json
+      tags:
+        - 聊天
+      summary: 提交聊天轮次（异步）
+      parameters:
+        - type: string
+          description: 登录票据凭证
+          name: token
+          in: header
+        - description: 聊天请求
+          name: chatRequest
+          in: body
+          required: true
+          schema:
+            $ref: '#/definitions/api.ChatRequest'
+      responses:
+        "202":
+          description: result 含 turnId 与 csid
+          schema:
+            $ref: '#/definitions/api.Done'
+        "400":
+          description: 请求或参数错误
+          schema:
+            $ref: '#/definitions/api.Failure'
+        "401":
+          description: 未登录
+          schema:
+            $ref: '#/definitions/api.Failure'
+        "403":
+          description: 无权限
+          schema:
+            $ref: '#/definitions/api.Failure'
+  /api/turns/{tid}/cancel:
+    post:
+      produces:
+        - application/json
+      tags:
+        - 聊天
+      summary: 取消聊天轮次
+      parameters:
+        - type: string
+          description: 登录票据凭证
+          name: token
+          in: header
+        - type: string
+          description: 轮次编号
+          name: tid
+          in: path
+          required: true
+      responses:
+        "202":
+          description: Accepted
+          schema:
+            $ref: '#/definitions/api.Done'
+        "401":
+          description: 未登录
+          schema:
+            $ref: '#/definitions/api.Failure'
+        "403":
+          description: 无权限
+          schema:
+            $ref: '#/definitions/api.Failure'
+        "404":
+          description: 轮次不存在
+          schema:
+            $ref: '#/definitions/api.Failure'
+        "409":
+          description: 轮次已终态
+          schema:
+            $ref: '#/definitions/api.Failure'
+  /api/turns/{tid}/events:
+    get:
+      produces:
+        - text/event-stream
+      tags:
+        - 聊天
+      summary: 轮次事件流
+      parameters:
+        - type: string
+          description: 登录票据凭证
+          name: token
+          in: header
+        - type: string
+          description: 轮次编号
+          name: tid
+          in: path
+          required: true
+        - type: integer
+          description: 游标：仅回放 seq 大于该值的事件
+          name: after
+          in: query
+      responses:
+        "200":
+          description: SSE 事件流
+          schema:
+            type: string
+        "401":
+          description: 未登录
+          schema:
+            $ref: '#/definitions/api.Failure'
+        "403":
+          description: 无权限
+          schema:
+            $ref: '#/definitions/api.Failure'
+        "429":
+          description: 并发事件流超限
+          schema:
+            $ref: '#/definitions/api.Failure'
   /api/verify:
     post:
       description: 验证用户Token for github.com/Chanzhaoyu/chatgpt-web
@@ -2970,15 +3117,6 @@ definitions:
         type: integer
       uid:
         type: string
-  api.ChatError:
-    type: object
-    properties:
-      code:
-        description: Code 归一化类别码，或链路级失败码 chain_exhausted。
-        type: string
-      message:
-        description: Message 可读文案。
-        type: string
   api.ChatMessage:
     type: object
     properties:
@@ -2991,7 +3129,7 @@ definitions:
           Error 是失败反馈：本次请求没有拿到可用回答。带该字段的报文之后才是结束消息，
           前端据此区分失败与正常结束。
         allOf:
-          - $ref: '#/definitions/api.ChatError'
+          - $ref: '#/definitions/convo.ChatError'
       finishReason:
         type: string
       id:
@@ -3001,7 +3139,7 @@ definitions:
           ModelFallback 是模型降级或恢复的通知：前端按 kind 分流，展示当前这次回答
           是由哪个模型给出的。通知消息不含增量内容。
         allOf:
-          - $ref: '#/definitions/api.ChatModelFallback'
+          - $ref: '#/definitions/convo.ChatModelFallback'
       name:
         type: string
       role:
@@ -3013,12 +3151,9 @@ definitions:
       title:
         type: string
       toolCallID:
-        description: For Role=tool prompts this should be set to the ID given in the assistant's prior request to call a tool.
         type: string
       toolCalls:
-        description: |-
-          For Role=assistant prompts this may be set to the tool calls generated by the model, such as function calls.
-          写入一律走 setToolCalls：直接赋值会漏掉过渡期的下划线别名，旧客户端将静默失去工具调用。
+        description: 写入一律走 SetToolCalls：直接赋值会漏掉过渡期的下划线别名，旧客户端将静默失去工具调用。
         type: array
         items:
           type: object
@@ -3028,42 +3163,15 @@ definitions:
           ToolResult 是工具执行结果的元信息：前端按 callID 与 ToolCalls 配对，
           把工具卡片从「已发起」更新到终态。结果正文不在报文里，需要时走 tool_result_read 回读。
         allOf:
-          - $ref: '#/definitions/api.ChatToolResult'
+          - $ref: '#/definitions/convo.ChatToolResult'
       tool_calls:
         description: |-
           Deprecated: 过渡期兼容旧客户端，与 ToolCalls 内容相同。
-          待所有客户端切换到 toolCalls 后移除，见 docs/plans/2026-11-12-001-fix-tool-call-json-naming-plan.md。
+          待所有客户端切换到 toolCalls 后移除，见 docs/plans/2026-11-12-001-fix-tool-call-json-naming-plan.md
         type: array
         items:
           type: object
           additionalProperties: {}
-  api.ChatModelFallback:
-    type: object
-    properties:
-      cooldownSeconds:
-        description: CooldownSeconds 主模型剩余冷却秒数，0 表示不在冷却中。
-        type: integer
-      fromModel:
-        description: FromModel 切换前的模型名。
-        type: string
-      fromProvider:
-        description: FromProvider 切换前的供应商。
-        type: string
-      kind:
-        description: Kind 通知类型：switched（本次发生切换）/ served_by_fallback（冷却窗口内由备用候选服务）/ restored（已回到主模型）。
-        type: string
-      message:
-        description: Message 同一张文案表渲染出的可读说明。
-        type: string
-      reason:
-        description: Reason 失败性质码，取值见 llm.ErrorCategory；机器可读，供前端分流。
-        type: string
-      toModel:
-        description: ToModel 切换后的模型名。
-        type: string
-      toProvider:
-        description: ToProvider 切换后的供应商。
-        type: string
   api.ChatRequest:
     type: object
     properties:
@@ -3093,30 +3201,6 @@ definitions:
           type: string
       stream:
         type: boolean
-  api.ChatToolResult:
-    type: object
-    properties:
-      callID:
-        description: CallID 是模型给出的工具调用编号，与 toolCalls[].id 对应，是配对主键。
-        type: string
-      clen:
-        description: CLen 是结果内容的原始字符数（rune，未截断）。
-        type: integer
-      dur:
-        description: Dur 是全流程耗时毫秒。
-        type: integer
-      err:
-        description: Err 是错误码，仅失败时出现，取值见 llm.ToolError* 常量。
-        type: string
-      name:
-        description: Name 是工具名。
-        type: string
-      seq:
-        description: Seq 是本次请求内的工具序号，从 0 起，跨轮递增；同一轮内的多个工具按调用顺序编号。
-        type: integer
-      status:
-        description: Status 是执行状态：ok / error / rejected。
-        type: string
   api.Done:
     type: object
     properties:
@@ -3512,6 +3596,66 @@ definitions:
     type: object
     properties:
       token:
+        type: string
+  convo.ChatError:
+    type: object
+    properties:
+      code:
+        description: Code 归一化类别码，或链路级失败码 chain_exhausted。
+        type: string
+      message:
+        description: Message 可读文案。
+        type: string
+  convo.ChatModelFallback:
+    type: object
+    properties:
+      cooldownSeconds:
+        description: CooldownSeconds 主模型剩余冷却秒数，0 表示不在冷却中。
+        type: integer
+      fromModel:
+        description: FromModel 切换前的模型名。
+        type: string
+      fromProvider:
+        description: FromProvider 切换前的供应商。
+        type: string
+      kind:
+        description: Kind 通知类型：switched（本次发生切换）/ served_by_fallback（冷却窗口内由备用候选服务）/ restored（已回到主模型）。
+        type: string
+      message:
+        description: Message 同一张文案表渲染出的可读说明。
+        type: string
+      reason:
+        description: Reason 失败性质码，取值见 llm.ErrorCategory；机器可读，供前端分流。
+        type: string
+      toModel:
+        description: ToModel 切换后的模型名。
+        type: string
+      toProvider:
+        description: ToProvider 切换后的供应商。
+        type: string
+  convo.ChatToolResult:
+    type: object
+    properties:
+      callID:
+        description: CallID 是模型给出的工具调用编号，与 ToolCalls[].id 对应，是配对主键。
+        type: string
+      clen:
+        description: CLen 是结果内容的原始字符数（rune，未截断）。
+        type: integer
+      dur:
+        description: Dur 是全流程耗时毫秒。
+        type: integer
+      err:
+        description: Err 是错误码，仅失败时出现，取值见 llm.ToolError* 常量。
+        type: string
+      name:
+        description: Name 是工具名。
+        type: string
+      seq:
+        description: Seq 是本次请求内的工具序号，从 0 起，跨轮递增；同一轮内的多个工具按调用顺序编号。
+        type: integer
+      status:
+        description: Status 是执行状态：ok / error / rejected。
         type: string
   convoMemory:
     type: object

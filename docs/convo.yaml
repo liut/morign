@@ -222,6 +222,38 @@ models:
         type: string
         tags: {bson: 'result', json: 'result', pg: ',notnull,type:text'}
         isset: true
+      - comment: 提交请求快照（worker 领取时据此重跑 prepareChatRequest）
+        name: Request
+        type: TurnRequest
+        tags: {bson: 'request', json: 'request,omitempty', pg: ",notnull,type:jsonb,default:'{}'"}
+        basic: true
+        isset: true
+      - type: comm.MetaField
+    oidcat: event
+    specNs: convo
+
+  - name: TurnEvent
+    comment: '轮次事件日志（流式输出的持久化，按 seq 回放）'
+    tableTag: 'convo_turn_event,alias:tev'
+    fields:
+      - type: comm.DefaultModel
+      - comment: 轮次编号
+        name: TurnID
+        type: oid.OID
+        tags: {bson: 'turnId', json: 'turnId', pg: ',notnull,type:bigint,unique:uk_turn_event_seq'}
+        isset: true
+        query: 'equal'
+      - comment: 轮内序号
+        name: Seq
+        type: int
+        tags: {bson: 'seq', json: 'seq', pg: ',notnull,type:int,unique:uk_turn_event_seq'}
+        isset: true
+        query: 'equal'
+      - comment: 事件报文（ChatMessage JSON）
+        name: Data
+        type: ChatMessage
+        tags: {bson: 'data', json: 'data', pg: ",notnull,type:jsonb,default:'{}'"}
+        isset: true
       - type: comm.MetaField
     oidcat: event
     specNs: convo
@@ -455,6 +487,7 @@ stores:
       - { name: Memory, type: LGCUD }
       - { name: UsageRecord, type: LGCD }
       - { name: ChatTurn, type: LGCUD }
+      - { name: TurnEvent, type: LGCUD }
       - { name: ToolRecord, type: LGCUD }
 
 

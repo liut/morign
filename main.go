@@ -24,7 +24,7 @@ import (
 	"github.com/liut/morign/pkg/services/tools"
 	"github.com/liut/morign/pkg/settings"
 	"github.com/liut/morign/pkg/web"
-	_ "github.com/liut/morign/pkg/web/api" // 触发 api 包的 init() 注册路由
+	webapi "github.com/liut/morign/pkg/web/api" // api 包 init() 注册路由；StartTurns 启动异步轮次 worker
 )
 
 const (
@@ -472,6 +472,7 @@ func webRun(cc *cli.Context) error {
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go stores.NewImportWorker(stores.Sgt().Corpus()).Run(wctx)
+	webapi.StartTurns(wctx)
 
 	go func() {
 		quit := make(chan os.Signal, 2)

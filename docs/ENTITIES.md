@@ -10,6 +10,36 @@ erDiagram
     convo_Session ||--o{ convo_Message : "contains"
     convo_Session ||--o{ convo_UsageRecord : "tracks"
     convo_Session ||--o{ corpus_ChatLog : "logs (deprecated)"
+    convo_Session ||--o{ convo_ChatTurn : "owns"
+    convo_ChatTurn ||--o{ convo_ToolRecord : "invokes"
+    convo_ChatTurn ||--o{ convo_TurnEvent : "logs"
+
+    convo_ChatTurn {
+        bigint id PK "OID"
+        bigint session_id "会话"
+        string idempotencyKey UK "幂等键"
+        string source "web/channel"
+        smallint status "queued/running/succeeded/failed/cancelled/interrupted"
+        jsonb request "执行快照 TurnRequest"
+        text result "终答或错误"
+        bigint owner_id "归属用户"
+    }
+
+    convo_TurnEvent {
+        bigint id PK "OID"
+        bigint turn_id "轮次"
+        int seq "轮内序号"
+        jsonb data "事件报文 ChatMessage"
+    }
+
+    convo_ToolRecord {
+        bigint id PK "OID"
+        bigint turn_id "轮次"
+        bigint session_id "会话"
+        int seq "轮内顺序"
+        string callId "工具调用编号"
+        string status "ok/error/rejected"
+    }
 
     corpus_Document ||--o{ corpus_DocVector : "embeds to"
     convo_Memory ||--o{ corpus_DocVector : "embeds to (same table)"

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"iter"
 	"strings"
@@ -9,6 +10,18 @@ import (
 
 	"github.com/liut/morign/pkg/services/llm"
 )
+
+// ErrMaxIterations agent 循环达到最大迭代次数仍未拿到终答。
+// 已知结局而非未知故障：单独归码，让用户拿到可行动的文案而不是兜底句。
+var ErrMaxIterations = errors.New("max loop iterations exceeded")
+
+// MaxIterationsCode 循环耗尽的失败码，与上游错误类别码并列。
+const MaxIterationsCode = "loop_exhausted"
+
+// maxIterationsErr 带上实际阈值。
+func maxIterationsErr(n int) error {
+	return fmt.Errorf("%w (%d)", ErrMaxIterations, n)
+}
 
 // AgentLoopOption is a functional option for AgentLoopConfig.
 type AgentLoopOption func(*AgentLoopConfig)
@@ -125,7 +138,7 @@ func (al *AgentLoop) Run(ctx context.Context, messages []llm.Message, tools []ll
 		}
 
 		// Safety net: max loop iterations exceeded
-		yield(nil, fmt.Errorf("max loop iterations (%d) exceeded", al.cfg.MaxLoop))
+		yield(nil, maxIterationsErr(al.cfg.MaxLoop))
 	}
 }
 
@@ -341,7 +354,7 @@ func (al *AgentLoop) RunNonStreaming(ctx context.Context, messages []llm.Message
 		}
 	}
 
-	return "", fmt.Errorf("max loop iterations (%d) exceeded", al.cfg.MaxLoop)
+	return "", maxIterationsErr(al.cfg.MaxLoop)
 }
 
 // chatModelCall 执行一次非流式模型调用，内部完成候选选择、重试与切换。

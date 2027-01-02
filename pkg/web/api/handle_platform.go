@@ -465,7 +465,7 @@ func (chh *channelHandler) acquireChannelTurn(ctx context.Context, p channel.Cha
 		RequestDigest:  turnDigest(msg.Content),
 		OwnerID:        owner,
 	}
-	gate, err := acquireTurn(ctx, chh.sto.Convo(), in, owner)
+	gate, err := acquireTurn(ctx, chh.sto.Convo(), in, owner, false)
 	if err != nil {
 		logger().Warn("channel: acquire turn failed", "channel", p.Name(), "msg_id", msg.MessageID, "err", err)
 		channelReplyError(p, msg, "服务暂时不可用，请稍后重试")

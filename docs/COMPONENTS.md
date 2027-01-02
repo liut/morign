@@ -25,6 +25,10 @@ graph TD
 
     subgraph "API Layer"
         CHAT[postChat]
+        TURN_SUB[postTurn]
+        TURN_EVT[turnEvents]
+        TURN_CAN[cancelTurn]
+        TURN_ACT[activeTurns]
         CONFIG[getConfig]
         HISTORY[getHistory]
         TOOLS[getTools]
@@ -38,6 +42,7 @@ graph TD
         EVENT[llm.Event]
         RUNNER[runner.Runner]
         TOOL_REG[tools.Registry]
+        TURN_W[turns.Worker]
         TOOL_EXEC[ToolExecutor]
         AGENT_SVC[Agent]
     end
@@ -140,7 +145,7 @@ HTTP Request
     └────┬────────────────────────────┘
          │
     ┌────▼────────────────────────────┐
-    │  Rate Limiter (opt.)            │ ← Redis 限流 (仅 /chat)
+    │  Rate Limiter (opt.)            │ ← Redis 限流 (仅 /chat 与 /turns)
     └────┬────────────────────────────┘
          │
     ┌────▼────────────────────────────┐

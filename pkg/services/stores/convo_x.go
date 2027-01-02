@@ -36,6 +36,13 @@ type ConvoStoreX interface {
 	GetTurnByIdempotencyKey(ctx context.Context, key string) (*convo.ChatTurn, error)
 	UpdateTurnStatus(ctx context.Context, id string, status convo.TurnStatus, result string) error
 	ReclaimInterruptedTurns(ctx context.Context) (int, error)
+	ClaimNextTurn(ctx context.Context) (*convo.ChatTurn, error)
+	MarkTurnCancelled(ctx context.Context, id string) (bool, error)
+	ListSessionTurns(ctx context.Context, sessionID string, since string) ([]*convo.ChatTurn, error)
+
+	AppendTurnEvents(ctx context.Context, events []convo.TurnEventBasic) error
+	ListTurnEvents(ctx context.Context, turnID string, afterSeq, limit int) ([]*convo.TurnEvent, error)
+	DeleteTerminalTurnEventsBefore(ctx context.Context, before time.Time) (int, error)
 
 	SpillToolResult(ctx context.Context, in convo.ToolRecordSpill) (string, error)
 	UpsertToolRecord(ctx context.Context, in convo.ToolRecordSpill) error
@@ -757,11 +764,125 @@ func isDuplicateKey(err error) bool {
 	return errors.As(err, &pgErr) && pgErr.Field('C') == "23505"
 }
 
+// ClaimNextTurn 原子领取一条 queued 轮次并置为 running，没有可领取时返回 ErrNotFound。
+// 领取排除「同会话已有 running 轮次」的行，让同会话串行在数据库层成立；
+// FOR UPDATE SKIP LOCKED 让多领取方互不阻塞、互不重复（样板见 ClaimImportTask）。
+func (s *convoStore) ClaimNextTurn(ctx context.Context) (*convo.ChatTurn, error) {
+	obj := new(convo.ChatTurn)
+	err := s.w.db.NewUpdate().
+		Model(obj).
+		Set("status = ?", int64(convo.TurnStatusRunning)).
+		Where("status = ?", int64(convo.TurnStatusQueued)).
+		Where("NOT EXISTS (SELECT 1 FROM ? r WHERE r.session_id = ct.session_id AND r.status = ?)",
+			pgIdent(convo.ChatTurnTable), int64(convo.TurnStatusRunning)).
+		Where("id = (SELECT id FROM ? WHERE status = ? ORDER BY created, id LIMIT 1 FOR UPDATE SKIP LOCKED)",
+			pgIdent(convo.ChatTurnTable), int64(convo.TurnStatusQueued)).
+		Returning("*").
+		Scan(ctx)
+	if err != nil {
+		if errors.Is(err, ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return obj, nil
+}
+
+// MarkTurnCancelled 仅对仍处 queued 的轮次生效，返回是否命中。
+// 条件更新让「取消」与「领取」在并发下最多只有一边成功。
+func (s *convoStore) MarkTurnCancelled(ctx context.Context, id string) (bool, error) {
+	res, err := s.w.db.NewUpdate().Model((*convo.ChatTurn)(nil)).
+		Set("status = ?", int64(convo.TurnStatusCancelled)).
+		Where("id = ?", int64(oid.Cast(id))).
+		Where("status = ?", int64(convo.TurnStatusQueued)).
+		Exec(ctx)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// ListSessionTurns 列出会话轮次，按创建序。不带 since 只回未结束轮次（queued/running）；
+// 带 since（轮次 id）回晚于该游标的全部非取消轮次（含终态），
+// 供前端发现断线期间完成的轮次。oid 编号随时间单调，id>游标 即「晚于」。
+func (s *convoStore) ListSessionTurns(ctx context.Context, sessionID string, since string) ([]*convo.ChatTurn, error) {
+	var objs []*convo.ChatTurn
+	q := s.w.db.NewSelect().Model(&objs).
+		Where("session_id = ?", int64(oid.Cast(sessionID)))
+	if since == "" {
+		q = q.Where("status IN (?)", pgList([]int64{int64(convo.TurnStatusQueued), int64(convo.TurnStatusRunning)}))
+	} else {
+		q = q.Where("id > ?", int64(oid.Cast(since))).
+			Where("status != ?", int64(convo.TurnStatusCancelled))
+	}
+	if err := q.OrderExpr("created, id").Scan(ctx); err != nil {
+		return nil, err
+	}
+	return objs, nil
+}
+
+// AppendTurnEvents 批量追加轮次事件。seq 由调用方单调分配；
+// (turnID, seq) 唯一键冲突属于调用方缺陷，错误原样返回。
+func (s *convoStore) AppendTurnEvents(ctx context.Context, events []convo.TurnEventBasic) error {
+	if len(events) == 0 {
+		return nil
+	}
+	objs := make([]*convo.TurnEvent, 0, len(events))
+	for _, in := range events {
+		obj := convo.NewTurnEventWithBasic(in)
+		if err := obj.Creating(); err != nil {
+			return err
+		}
+		dbMetaUp(ctx, s.w.db, obj)
+		objs = append(objs, obj)
+	}
+	_, err := s.w.db.NewInsert().Model(&objs).Exec(ctx)
+	return err
+}
+
+// ListTurnEvents 按游标读取轮次事件：seq > afterSeq，升序，最多 limit 条。
+func (s *convoStore) ListTurnEvents(ctx context.Context, turnID string, afterSeq, limit int) ([]*convo.TurnEvent, error) {
+	var objs []*convo.TurnEvent
+	q := s.w.db.NewSelect().Model(&objs).
+		Where("turn_id = ?", int64(oid.Cast(turnID))).
+		Where("seq > ?", afterSeq).
+		Order("seq")
+	if limit > 0 {
+		q = q.Limit(limit)
+	}
+	if err := q.Scan(ctx); err != nil {
+		return nil, err
+	}
+	return objs, nil
+}
+
+// DeleteTerminalTurnEventsBefore 删除终态轮次在 before 之前的事件行，返回删除条数。
+func (s *convoStore) DeleteTerminalTurnEventsBefore(ctx context.Context, before time.Time) (int, error) {
+	res, err := s.w.db.NewDelete().Model((*convo.TurnEvent)(nil)).
+		Where("created < ?", before).
+		Where("turn_id IN (SELECT id FROM ? WHERE status IN (?))",
+			pgIdent(convo.ChatTurnTable),
+			pgList([]int64{int64(convo.TurnStatusSucceeded), int64(convo.TurnStatusFailed), int64(convo.TurnStatusCancelled), int64(convo.TurnStatusInterrupted)})).
+		Exec(ctx)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
 // dbBeforeDeleteSession 拒绝非本人且非 keeper 的删除，放行后清理会话的附属记录。
 // 子表随会话一并消失：走硬删而非 op_affect_delete —— 移动删除会把答案原文留在 trash schema 里。
 func dbBeforeDeleteSession(ctx context.Context, db ormDB, obj *convo.Session) error {
 	if !ownerAllowed(ctx, obj.OwnerID) {
 		return ErrForbidden
+	}
+	// 事件行只挂 turn_id，须在轮次消失前按子查询先行删除。
+	if _, err := db.NewDelete().Model((*convo.TurnEvent)(nil)).
+		Where("turn_id IN (SELECT id FROM ? WHERE session_id = ?)", pgIdent(convo.ChatTurnTable), int64(obj.ID)).
+		Exec(ctx); err != nil {
+		return err
 	}
 	for _, m := range []any{(*convo.Message)(nil), (*convo.ToolRecord)(nil), (*convo.ChatTurn)(nil)} {
 		if _, err := db.NewDelete().Model(m).Where("session_id = ?", int64(obj.ID)).Exec(ctx); err != nil {

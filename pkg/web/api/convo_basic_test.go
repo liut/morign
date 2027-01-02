@@ -23,7 +23,7 @@ func TestChatMessageToolCallsJSON(t *testing.T) {
 	}
 
 	var msg ChatMessage
-	msg.setToolCalls(calls)
+	msg.SetToolCalls(calls)
 
 	data, err := json.Marshal(msg)
 	if err != nil {
@@ -63,7 +63,7 @@ func TestChatMessageToolCallsJSON(t *testing.T) {
 // 过渡期的两个键必须内容一致，客户端只应依赖 toolCalls。
 func TestChatMessageToolCallsLegacyMatches(t *testing.T) {
 	var msg ChatMessage
-	msg.setToolCalls([]map[string]any{{"id": "call_1", "type": "function"}})
+	msg.SetToolCalls([]map[string]any{{"id": "call_1", "type": "function"}})
 
 	data, err := json.Marshal(msg)
 	if err != nil {
@@ -124,7 +124,7 @@ func TestChatMessageToolCallIDJSON(t *testing.T) {
 // SSE 实际写出的报文：驼峰为主键，下划线别名同时在场。
 func TestWriteEventToolCallsPayload(t *testing.T) {
 	var cm ChatMessage
-	cm.setToolCalls([]map[string]any{{"id": "call_1", "type": "function"}})
+	cm.SetToolCalls([]map[string]any{{"id": "call_1", "type": "function"}})
 	cm.FinishReason = "tool_calls"
 
 	var buf bytes.Buffer
@@ -175,8 +175,9 @@ func TestApplyToolCalls(t *testing.T) {
 	if cm.FinishReason != string(llm.FinishReasonToolCalls) {
 		t.Errorf("FinishReason = %q, want %q", cm.FinishReason, llm.FinishReasonToolCalls)
 	}
+	//nolint:staticcheck // 该测试正是验证 ToolCallsLegacy 过渡别名的行为
 	if len(cm.ToolCalls) != 1 || len(cm.ToolCallsLegacy) != 1 {
-		t.Fatalf("ToolCalls = %v, ToolCallsLegacy = %v; want one call each", cm.ToolCalls, cm.ToolCallsLegacy)
+		t.Fatalf("ToolCalls = %v, ToolCallsLegacy = %v; want one call each", cm.ToolCalls, cm.ToolCallsLegacy) //nolint:staticcheck
 	}
 
 	data, err := json.Marshal(cm)

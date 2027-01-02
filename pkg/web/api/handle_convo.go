@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/cupogo/querybind"
 	"github.com/go-chi/chi/v5"
@@ -18,12 +17,10 @@ import (
 
 	"github.com/liut/morign/pkg/models/aigc"
 	"github.com/liut/morign/pkg/models/convo"
-	"github.com/liut/morign/pkg/models/corpus"
 	"github.com/liut/morign/pkg/services/agent"
 	"github.com/liut/morign/pkg/services/llm"
 	"github.com/liut/morign/pkg/services/stores"
 	"github.com/liut/morign/pkg/settings"
-	"github.com/liut/morign/pkg/utils/words"
 )
 
 func init() {
@@ -74,6 +71,7 @@ type chatRequest struct {
 	skills   []string
 	turnID   string // 幂等轮次编号
 	retry    bool   // 重试或重新生成：按新请求执行，不参与幂等判定
+	remoteIP string // 提交来源 IP：旧路径取自连接，worker 路径取自请求快照
 }
 
 func (a *api) prepareChatRequest(ctx context.Context, param *ChatRequest) *chatRequest {
@@ -138,6 +136,7 @@ func (a *api) postChat(w http.ResponseWriter, r *http.Request) {
 	isStream := param.Stream || isSSE
 	ccr := a.prepareChatRequest(r.Context(), &param)
 	ccr.isSSE = isSSE
+	ccr.remoteIP, _, _ = strings.Cut(r.RemoteAddr, ":")
 
 	// 非流式没有事件流：降级与恢复通知靠回调收进响应体。
 	var notices []*llm.ModelNotice
@@ -162,7 +161,7 @@ func (a *api) postChat(w http.ResponseWriter, r *http.Request) {
 	logger().Info("chat", "csid", param.GetConversionID(), "msgs", len(ccr.messages), "prompt", param.Prompt, "ip", r.RemoteAddr)
 
 	// 幂等：同一幂等键的重复投递只执行一次模型调用。
-	gate, err := a.acquireChatTurn(r.Context(), &param, ccr)
+	gate, err := a.acquireChatTurn(r.Context(), &param, ccr, false)
 	if err != nil {
 		logger().Warn("chat: acquire turn failed", "err", err)
 		apiFail(w, r, 503, err)
@@ -245,7 +244,8 @@ func writeEvent(w io.Writer, id string, m any) bool {
 	return true
 }
 
-// handleSSEStream runs the agent loop and writes events to the SSE response.
+// handleSSEStream 旧 POST-SSE 路径的薄包装：写响应头、把内核事件写回 ResponseWriter、
+// 写轮次终态、补 [DONE]。事件语义在 consumeTurn 只有一份。
 func (a *api) handleSSEStream(w http.ResponseWriter, r *http.Request, ctx context.Context, loop *agent.AgentLoop, ccr *chatRequest) {
 	if _, ok := w.(http.Flusher); !ok {
 		http.Error(w, "Streaming unsupported!", http.StatusInternalServerError)
@@ -258,179 +258,14 @@ func (a *api) handleSSEStream(w http.ResponseWriter, r *http.Request, ctx contex
 	w.Header().Add("Conversation-ID", ccr.cs.GetID())
 	w.(http.Flusher).Flush()
 
-	cctx := ctx
-	tracker := newTurnToolTracker()
-	cctx = contextWithTurnTracker(cctx, tracker)
-
-	var (
-		answer         string
-		think          string
-		usage          *llm.Usage
-		finish         llm.FinishReason
-		chunkIdx       int
-		lastWriteEmpty bool
-		runErr         error
-		// failCode 失败反馈的类别码，由终止通知带出。
-		failCode string
-	)
-
-	for event, err := range loop.Run(cctx, ccr.messages, ccr.tools) {
-		if err != nil {
-			logger().Info("agent loop error", "err", err)
-			runErr = err
-			break
-		}
-
-		// 通知事件：降级、恢复或终止。写一条带通知字段的消息，不累加进 answer。
-		if event.Notice != nil {
-			notice := event.Notice
-			if notice.Kind == llm.NoticeKindFailed {
-				failCode = notice.Code
-			}
-			var partial string
-			answer, think, partial = applyNotice(answer, think, notice)
-			// 被截掉的半截文本只进原始记录，不进配对历史：配对历史里只有最终
-			// 那次成功产出的完整答案。
-			if partial != "" {
-				if err := a.rnr.AppendRawMessage(context.WithoutCancel(cctx), ccr.cs.GetID(), "assistant", partial); err != nil {
-					logger().Info("persist partial record fail", "err", err)
-				}
-			}
-			chunkIdx++
-			if !writeModelFallback(w, strconv.Itoa(chunkIdx), notice) {
-				break
-			}
-			continue
-		}
-
-		if event.ToolResult != nil {
-			tracker.called.Store(true)
-			// 工具轨迹落原始记录：客户端断开也不该丢。
-			if err := a.rnr.Persist(context.WithoutCancel(cctx), ccr.cs.GetID(), event); err != nil {
-				logger().Info("persist tool record fail", "err", err)
-			}
-			// 工具结果也下发：前端据此把工具卡片从「已发起」更新到终态。
-			// 取消路径在执行层整批丢弃，不会走到这里，取消不会被伪装成失败。
-			chunkIdx++
-			if !writeToolResult(w, strconv.Itoa(chunkIdx), event) {
-				break
-			}
-			continue
-		}
-
-		var cm ChatMessage
-		cm.Delta = event.Delta
-		cm.Think = event.Think
-
-		answer += event.Delta
-		think += event.Think
-
-		if event.Usage != nil {
-			usage = event.Usage
-		}
-
-		if event.Done {
-			finish = event.StopReason
-
-			if len(event.ToolCalls) > 0 && event.StopReason == llm.FinishReasonToolCalls {
-				applyToolCalls(&cm, event, ccr.cs.GetID())
-				chunkIdx++
-				_ = writeEvent(w, strconv.Itoa(chunkIdx), &cm)
-			}
-
-			if event.Usage != nil {
-				meta := map[string]any{
-					"prompt":     ccr.prompt,
-					"answerHead": words.TakeHead(answer, 12, ".."),
-					"answerTail": words.TakeTail(answer, 15, ".."),
-				}
-				if len(event.ResponseID) > 0 {
-					meta["resposeID"] = event.ResponseID
-				}
-				if err := a.rnr.Persist(r.Context(), ccr.cs.GetID(), &llm.Event{
-					Author:   "assistant",
-					Usage:    event.Usage,
-					Model:    event.Model,
-					MsgCount: ccr.msgCount,
-					Meta:     meta,
-				}); err != nil {
-					logger().Info("persist usage fail", "err", err)
-				}
-			}
-
-			lastWriteEmpty = false
-			continue
-		}
-
-		isEmpty := event.Delta == "" && event.Think == "" && len(cm.ToolCalls) == 0
-		if !isEmpty || !lastWriteEmpty {
-			chunkIdx++
-			if !writeEvent(w, strconv.Itoa(chunkIdx), &cm) {
-				break
-			}
-		}
-		lastWriteEmpty = isEmpty
-	}
-
-	logger().Info("stream response", "answer_len", len(answer), "finish", finish)
-
-	finishTurn(r.Context(), a.sto.Convo(), ccr.turnID, answer, tracker.called.Load(), runErr)
-
-	if len(answer) > 0 {
-		// 原始记录与请求解绑：客户端断开也不该丢掉这段对话。
-		if err := a.rnr.Persist(context.WithoutCancel(ctx), ccr.cs.GetID(), &llm.Event{
-			Author:     "assistant",
-			Delta:      answer,
-			Think:      think,
-			UserPrompt: ccr.prompt,
-		}); err != nil {
-			logger().Info("persist fail", "err", err)
-		}
-	}
-
-	if settings.Current.QAChatLog && len(answer) > 0 {
-		in := corpus.ChatLogBasic{
-			ChatID:   ccr.cs.GetOID(),
-			Question: ccr.prompt,
-			Answer:   answer,
-		}
-		ip, _, _ := strings.Cut(r.RemoteAddr, ":")
-		in.MetaAddKVs("ip", ip)
-		if usage != nil {
-			in.MetaAddKVs("usage", usage)
-		}
-		_, err := stores.Sgt().Corpus().CreateChatLog(r.Context(), in)
-		if err != nil {
-			logger().Info("save chat log fail", "err", err)
-		}
-	}
-
-	ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
-	defer cancel()
-
-	// 失败反馈先于结束消息：前端据此区分失败与正常结束。
-	if runErr != nil {
-		if failCode == "" {
-			failCode = llmErrorCode(runErr)
-		}
+	chunkIdx := 0
+	write := func(cm *ChatMessage) {
 		chunkIdx++
-		_ = writeChatError(w, strconv.Itoa(chunkIdx), failCode)
+		writeEvent(w, strconv.Itoa(chunkIdx), cm)
 	}
 
-	var doneCm ChatMessage
-	chunkIdx++
-	doneCm.ConversationID = ccr.cs.GetID()
-	doneCm.FinishReason = string(finish)
-
-	history, err := ccr.cs.ListHistory(ctx)
-	if err == nil && len(history) > 0 {
-		title, err := stores.GetHistorySummary(ctx, history)
-		if err == nil {
-			doneCm.Title = title
-		}
-	}
-
-	_ = writeEvent(w, strconv.Itoa(chunkIdx), &doneCm)
+	outcome := a.consumeTurn(ctx, loop, ccr, write)
+	finishTurn(r.Context(), a.sto.Convo(), ccr.turnID, outcome.answer, outcome.toolRan, outcome.runErr)
 
 	chunkIdx++
 	_ = writeEvent(w, strconv.Itoa(chunkIdx), esDone)
@@ -579,7 +414,7 @@ func (a *api) getTools(w http.ResponseWriter, r *http.Request) {
 // applyToolCalls 把工具调用事件装配成对外消息：驼峰为主键，过渡期同时保留下划线别名。
 // 装配点收敛在此，写入方绕过它就会漏掉别名，旧客户端将静默失去工具调用。
 func applyToolCalls(cm *ChatMessage, event *llm.Event, csid string) {
-	cm.setToolCalls(convertToolCallsForJSON(event.ToolCalls))
+	cm.SetToolCalls(convertToolCallsForJSON(event.ToolCalls))
 	cm.ConversationID = csid
 	cm.FinishReason = string(event.StopReason)
 }

@@ -308,7 +308,9 @@ var (
 type ResultLogs map[string]any
 
 // formatValue 格式化单个值
-// string 取前 30 字符，slice 遍历处理，map 递归处理，其他返回 ""
+// string 取前 50 字符，[]any/map[string]any 保持原有递归；
+// 其余类型（bool、数字、带类型切片与结构体——MCP 结果的 content 都在这）交给 %v，
+// 它本就递归可读打印且 map 键有序，只加长度闸防日志爆炸。
 func formatValue(v any) string {
 	switch val := v.(type) {
 	case string:
@@ -331,6 +333,14 @@ func formatValue(v any) string {
 		}
 		sb.WriteString("]")
 		return sb.String()
+	case []map[string]any:
+		// MCP 结果 content 数组的实际类型（BuildToolErrorResult 等构造），
+		// 类型开关不认赋值兼容，必须单列，否则进不了下面的 map 递归。
+		items := make([]any, len(val))
+		for i, m := range val {
+			items[i] = m
+		}
+		return formatValue(items)
 	case map[string]any:
 		if len(val) == 0 {
 			return ""
@@ -348,11 +358,11 @@ func formatValue(v any) string {
 		sb.WriteString("}")
 		return sb.String()
 	}
-	return ""
+	return words.TakeHead(fmt.Sprintf("%v", v), 120, "..")
 }
 
 // String 实现 fmt.Stringer 接口，返回格式化的结果日志
-// 格式为 {key: val[0:min(30,len(val)}，如果值不是 string/slice/map，则为 key: ""
+// 格式为 {key: val}，字符串截 50，其余类型 %v 兜底并截 120。
 func (rl ResultLogs) String() string {
 	if rl == nil {
 		return ""

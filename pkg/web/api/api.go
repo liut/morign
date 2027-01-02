@@ -22,6 +22,7 @@ import (
 	"github.com/liut/morign/pkg/services/llm"
 	"github.com/liut/morign/pkg/services/stores"
 	"github.com/liut/morign/pkg/services/tools"
+	"github.com/liut/morign/pkg/services/turns"
 	"github.com/liut/morign/pkg/settings"
 	"github.com/liut/morign/pkg/web/resp"
 	"github.com/liut/morign/pkg/web/routes"
@@ -55,6 +56,56 @@ type api struct {
 	// chain 候选链状态持有者。Web 与所有频道共享同一个实例，
 	// 冷却窗口与不可用标记在进程内一致。
 	chain *agent.ModelChain
+
+	// turns 异步轮次 worker（提交/消费分离路径）。
+	turns *turns.Worker
+	// streams 事件流并发上限闸（按用户）。
+	streams *streamLimiter
+}
+
+// startedAPI 供 main 在路由装配后启动 worker（进程生命周期归 main 的 wctx）。
+var startedAPI *api
+
+// StartTurns 启动轮次 worker 与事件日志保留期扫描；需在路由装配后调用。
+func StartTurns(ctx context.Context) {
+	if startedAPI == nil {
+		return
+	}
+	a := startedAPI
+	a.turns = turns.New(convoTurnStore{a.sto.Convo()}, a.sto.Convo(), &turnRunner{a}, turns.Options{
+		Timeout:       settings.Current.TurnTimeout,
+		MaxConcurrent: settings.Current.TurnConcurrency,
+		Logger:        logger(),
+	})
+	go func() {
+		if err := a.turns.Run(ctx); err != nil {
+			logger().Error("turns worker exited with error", "err", err)
+		}
+	}()
+	go a.retentionLoop(ctx)
+}
+
+// retentionLoop 每小时删除超过保留期的终态轮次事件行。
+func (a *api) retentionLoop(ctx context.Context) {
+	retention := settings.Current.TurnEventRetention
+	if retention <= 0 {
+		retention = 7 * 24 * time.Hour
+	}
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			n, err := a.sto.Convo().DeleteTerminalTurnEventsBefore(ctx, time.Now().Add(-retention))
+			if err != nil {
+				logger().Warn("turn event retention sweep failed", "err", err)
+			} else if n > 0 {
+				logger().Info("turn event retention sweep", "deleted", n)
+			}
+		}
+	}
 }
 
 func init() {
@@ -63,6 +114,7 @@ func init() {
 
 func strap(r chi.Router) {
 	a := newapi(stores.Sgt())
+	startedAPI = a
 	a.Strap(r)
 }
 
@@ -114,6 +166,7 @@ func newapi(sto stores.Storage) *api {
 		toolExec: newToolExecutor(toolreg, sto.Convo()),
 		rnr:      newRunner(stores.NewSessionStore(sto), stores.NewHistoryStore(sto)),
 		chain:    buildModelChain(llmClient, settings.Current),
+		streams:  newStreamLimiter(),
 	}
 }
 
@@ -257,6 +310,7 @@ func (a *api) Strap(router chi.Router) {
 		limited := pr.With(middleware.Handler)
 		limited.Post("/chat", a.postChat)
 		limited.Post("/chat-{suffix}", a.postChat)
+		limited.Post("/turns", a.postTurn)
 	})
 
 	// 初始化平台适配器（HTTP webhook 回调等）

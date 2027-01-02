@@ -109,6 +109,19 @@ AI 聊天后端，集知识库问答、MCP 工具与 OAuth 认证于一体。
 
 </details>
 
+### 异步轮次（提交与消费分离）
+
+聊天可以两段式进行，连接变成可抛弃视图：断开不杀轮次，刷新/换设备可追平进度。
+
+> | 端点 | 方法 | 说明 |
+> |------|------|------|
+> | `/api/turns` | POST | 提交轮次，`202` 返回 `{turnId, csid}`；同请求重复提交返回既有 `turnId`（attach），在飞不抢占、后续排队执行 |
+> | `/api/turns/{tid}/events` | GET | SSE 事件流：按 `?after=<seq>` 或 `Last-Event-ID` 游标续传；先回放后实时，终态补 done 与 `[DONE]` |
+> | `/api/turns/{tid}/cancel` | POST | 显式取消：queued 直接终止，running 中断执行；终态返回 409 |
+> | `/api/conversation/{csid}/turns` | GET | 会话轮次：默认返回未结束轮次（queued/running）；`?since=<轮次id>` 返回晚于该轮次的全部非取消轮次（含终态），供重进会话时发现断线期间已完成的轮次并回放补气泡 |
+
+四个端点均要求登录身份（未登录 401，他人轮次 403）；提交与 `/chat` 共用限流闸。旧 `POST /api/chat` 同步流式路径保留不变。事件报文字段与 SSE 流式路径完全一致（delta/toolCalls/toolResult/modelFallback/error/done）。
+
 ### 语料导入 🔑
 
 CSV 上传是异步的：`POST /api/corpus/imports` 接收 `multipart/form-data` 的 `file` 字段（UTF-8 CSV，表头 `title,heading,content`，最大 10 MiB），返回 `pending` 状态的任务；后台 worker 逐个处理。之后用 `GET /api/corpus/imports`（可按 `status`/`filename` 过滤，用 `limit`/`page` 分页，`sort` 排序）或 `GET /api/corpus/imports/{id}` 查询进度、计数和失败详情。CSV 原文随任务保存，读取接口不会返回。
@@ -274,6 +287,9 @@ HTTPS_PROXY=socks5://proxy.my-company.xyz:1081
 | `MORIGN_MAX_LOOP_ITERATIONS` | 12 | Agent 工具调用循环次数上限 |
 | `MORIGN_TOOL_RESULT_MAX_CHARS` | 20000 | 单次工具结果长度上限（字符数），超出即截断，0 表示不限制 |
 | `MORIGN_MCP_TOOL_TIMEOUT_SECONDS` | 900 | 单次 MCP 请求超时秒数，兜底防挂起，0 表示不限制 |
+| `MORIGN_TURN_TIMEOUT` | 10m | 异步轮次单轮执行上限，超时按失败收口 |
+| `MORIGN_TURN_CONCURRENCY` | 4 | 异步轮次跨会话并发上限（同会话始终串行） |
+| `MORIGN_TURN_EVENT_RETENTION` | 168h | 终态轮次事件日志保留期，按期清扫 |
 
 其他开关（skill 注入、记忆分层、OAuth、Sentry 等）可用 `./morign usage` 查看。
 

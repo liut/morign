@@ -245,9 +245,6 @@ func (e *ToolExecutor) callTool(ctx context.Context, tc llm.ToolCall, seq int) (
 		return toolErrorResult(tc.ID, tc.Function.Name, llm.ToolErrorExecutionFailed, err.Error(), args, seq, elapsedMS(start))
 	}
 
-	slog.Info("invokeTool ok", "toolCallName", tc.Function.Name,
-		"content", tools.ResultLogs(content))
-
 	// After hook
 	if e.AfterToolCall != nil {
 		content = e.AfterToolCall(ctx, tc.Function.Name, content)
@@ -267,6 +264,17 @@ func (e *ToolExecutor) callTool(ctx context.Context, tc llm.ToolCall, seq int) (
 	}
 	full := toolResultText(content)
 	durationMS := elapsedMS(start)
+
+	// 业务错误随调用成功返回、只入库不经过任何日志路径：在分类点打 Warn，
+	// detail 是模型将看到的同款文本，callID 可与前端错误帧对上。
+	if status == llm.ToolStatusOK {
+		slog.Info("invokeTool ok", "toolCallName", tc.Function.Name,
+			"content", tools.ResultLogs(content))
+	} else {
+		slog.Warn("invokeTool business error", "toolCallName", tc.Function.Name,
+			"callID", tc.ID, "detail", words.TakeHead(full, 300, ".."))
+	}
+
 	return toolResultEvent(tc.ID, tc.Function.Name,
 		e.spillToolResult(ctx, tc, seq, args, full, status, code, durationMS),
 		terminate, status, code, args, seq, durationMS, utf8.RuneCountInString(full))

@@ -19,6 +19,7 @@ import (
 type sessionTree struct {
 	sessionID string
 	owner     oid.OID
+	turnID    string
 }
 
 // seedSessionTree 建会话并挂上消息、工具记录、轮次各一行。
@@ -66,7 +67,14 @@ func seedSessionTree(t *testing.T, ctx context.Context, suffix string) sessionTr
 		t.Fatalf("CreateToolRecord() error = %v", err)
 	}
 
-	return sessionTree{sessionID: sess.StringID(), owner: owner}
+	// 事件行只挂 turn_id：会话删除必须在轮次消失前按子查询清掉它们。
+	if err := Sgt().Convo().AppendTurnEvents(asOwner, []convo.TurnEventBasic{
+		{TurnID: turn.ID, Seq: 1, Data: convo.ChatMessage{Delta: "流式原文"}},
+	}); err != nil {
+		t.Fatalf("AppendTurnEvents() error = %v", err)
+	}
+
+	return sessionTree{sessionID: sess.StringID(), owner: owner, turnID: turn.StringID()}
 }
 
 // countSessionRows 统计某表里属于该会话的行数；表不存在时返回 0。
@@ -117,6 +125,16 @@ func TestIntegration_DeleteSessionCascadesChildren(t *testing.T) {
 	}
 
 	assertChildrenGone(t, ctx, sessionID)
+
+	// 事件行按 turn_id 归属，同样不得在会话删除后残留。
+	n, err := Sgt().db.NewSelect().Table("convo_turn_event").
+		Where("turn_id = ?", int64(oid.Cast(tree.turnID))).Count(ctx)
+	if err != nil {
+		t.Fatalf("count convo_turn_event: %v", err)
+	}
+	if n != 0 {
+		t.Errorf("convo_turn_event keeps %d rows of the deleted session", n)
+	}
 
 	// 答案原文不许留在 trash schema：移动删除等于换个地方存着答案。
 	for _, tbl := range childTables {

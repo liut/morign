@@ -16,10 +16,11 @@ type ConvoUser = convo.User
 // type ConvoSession = convo.Session
 // type ConvoThirdUser = convo.ThirdUser
 // type ConvoToolRecord = convo.ToolRecord
+// type ConvoTurnEvent = convo.TurnEvent
 // type ConvoUsageRecord = convo.UsageRecord
 
 func init() {
-	RegisterModel((*convo.Session)(nil), (*convo.Message)(nil), (*convo.UsageRecord)(nil), (*convo.ChatTurn)(nil), (*convo.ToolRecord)(nil), (*convo.User)(nil), (*convo.ThirdUser)(nil), (*convo.Memory)(nil))
+	RegisterModel((*convo.Session)(nil), (*convo.Message)(nil), (*convo.UsageRecord)(nil), (*convo.ChatTurn)(nil), (*convo.TurnEvent)(nil), (*convo.ToolRecord)(nil), (*convo.User)(nil), (*convo.ThirdUser)(nil), (*convo.Memory)(nil))
 }
 
 type ConvoStore interface {
@@ -61,6 +62,12 @@ type ConvoStore interface {
 	CreateChatTurn(ctx context.Context, in convo.ChatTurnBasic) (obj *convo.ChatTurn, err error)
 	UpdateChatTurn(ctx context.Context, id string, in convo.ChatTurnSet) error
 	DeleteChatTurn(ctx context.Context, id string) error
+
+	ListTurnEvent(ctx context.Context, spec *ConvoTurnEventSpec) (data convo.TurnEvents, total int, err error)
+	GetTurnEvent(ctx context.Context, id string) (obj *convo.TurnEvent, err error)
+	CreateTurnEvent(ctx context.Context, in convo.TurnEventBasic) (obj *convo.TurnEvent, err error)
+	UpdateTurnEvent(ctx context.Context, id string, in convo.TurnEventSet) error
+	DeleteTurnEvent(ctx context.Context, id string) error
 
 	ListToolRecord(ctx context.Context, spec *ConvoToolRecordSpec) (data convo.ToolRecords, total int, err error)
 	GetToolRecord(ctx context.Context, id string) (obj *convo.ToolRecord, err error)
@@ -246,6 +253,24 @@ func (spec *ConvoChatTurnSpec) Sift(q *ormQuery) *ormQuery {
 	q, _ = siftEqual(q, "source", spec.Source, false)
 	q, _ = siftEqual(q, "status", spec.Status, false)
 	q, _ = siftOID(q, "owner_id", spec.OwnerID, false)
+
+	return q
+}
+
+type ConvoTurnEventSpec struct {
+	PageSpec
+	ModelSpec
+
+	// 轮次编号
+	TurnID string `extensions:"x-order=A" form:"turnId" json:"turnId"`
+	// 轮内序号
+	Seq int `extensions:"x-order=B" form:"seq" json:"seq"`
+}
+
+func (spec *ConvoTurnEventSpec) Sift(q *ormQuery) *ormQuery {
+	q = spec.ModelSpec.Sift(q)
+	q, _ = siftOID(q, "turn_id", spec.TurnID, false)
+	q, _ = siftEqual(q, "seq", spec.Seq, false)
 
 	return q
 }
@@ -539,6 +564,37 @@ func (s *convoStore) UpdateChatTurn(ctx context.Context, id string, in convo.Cha
 }
 func (s *convoStore) DeleteChatTurn(ctx context.Context, id string) error {
 	obj := new(convo.ChatTurn)
+	return s.w.db.DeleteModel(ctx, obj, id)
+}
+
+func (s *convoStore) ListTurnEvent(ctx context.Context, spec *ConvoTurnEventSpec) (data convo.TurnEvents, total int, err error) {
+	total, err = s.w.db.ListModel(ctx, spec, &data)
+	return
+}
+func (s *convoStore) GetTurnEvent(ctx context.Context, id string) (obj *convo.TurnEvent, err error) {
+	obj = new(convo.TurnEvent)
+	err = dbGetWithPKID(ctx, s.w.db, obj, id)
+
+	return
+}
+func (s *convoStore) CreateTurnEvent(ctx context.Context, in convo.TurnEventBasic) (obj *convo.TurnEvent, err error) {
+	obj = convo.NewTurnEventWithBasic(in)
+	dbMetaUp(ctx, s.w.db, obj)
+	err = dbInsert(ctx, s.w.db, obj)
+	return
+}
+func (s *convoStore) UpdateTurnEvent(ctx context.Context, id string, in convo.TurnEventSet) error {
+	exist := new(convo.TurnEvent)
+	if err := dbGetWithPKID(ctx, s.w.db, exist, id); err != nil {
+		return err
+	}
+	exist.SetIsUpdate(true)
+	exist.SetWith(in)
+	dbMetaUp(ctx, s.w.db, exist)
+	return dbUpdate(ctx, s.w.db, exist)
+}
+func (s *convoStore) DeleteTurnEvent(ctx context.Context, id string) error {
+	obj := new(convo.TurnEvent)
 	return s.w.db.DeleteModel(ctx, obj, id)
 }
 

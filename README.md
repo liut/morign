@@ -110,6 +110,19 @@ AI chat backend with knowledge base Q&A, MCP tools, and OAuth authentication.
 
 </details>
 
+### Async turns (submit / consume separation)
+
+Chat can run in two phases, making the connection a disposable view: disconnects no longer kill a turn; refresh or a different device can catch up on progress.
+
+> | Endpoint | Method | Notes |
+> |----------|--------|-------|
+> | `/api/turns` | POST | Submit a turn; `202` with `{turnId, csid}`. Duplicate submissions of the same request return the existing `turnId` (attach). Running turns are never preempted; follow-ups queue. |
+> | `/api/turns/{tid}/events` | GET | SSE event stream: resume via `?after=<seq>` or `Last-Event-ID`; replay then live tail; terminal turns end with done + `[DONE]` |
+> | `/api/turns/{tid}/cancel` | POST | Explicit cancel: queued turns abort directly, running turns interrupt; terminal turns return 409 |
+> | `/api/conversation/{csid}/turns` | GET | Session turns: defaults to unfinished (queued/running); `?since=<turnId>` returns every non-cancelled turn after that id (terminal included) — discovery of turns completed while disconnected, replayed into bubbles |
+
+All four endpoints require a signed-in identity (401 anonymous, 403 for others' turns); submit shares the `/chat` rate limiter. The legacy synchronous `POST /api/chat` streaming path is unchanged. Event payload fields are identical to the SSE stream (delta/toolCalls/toolResult/modelFallback/error/done).
+
 ### Corpus import 🔑
 
 CSV upload is asynchronous: `POST /api/corpus/imports` takes a multipart `file` field (UTF-8 CSV, header `title,heading,content`, max 10 MiB) and returns a task in `pending` state; a background worker picks up pending tasks one at a time. Poll `GET /api/corpus/imports` (filter by `status`/`filename`, page with `limit`/`page`, sort with `sort`) or `GET /api/corpus/imports/{id}` for counts and failure details. CSV content is stored with the task and never returned by the read endpoints.
@@ -276,6 +289,9 @@ HTTPS_PROXY=socks5://proxy.my-company.xyz:1081
 | `MORIGN_MAX_LOOP_ITERATIONS` | 12 | Max agent tool call loop iterations |
 | `MORIGN_TOOL_RESULT_MAX_CHARS` | 20000 | Max characters per tool result before truncation (0 = unlimited) |
 | `MORIGN_MCP_TOOL_TIMEOUT_SECONDS` | 900 | Timeout for a single MCP HTTP request, guards against hangs (0 = unlimited) |
+| `MORIGN_TURN_TIMEOUT` | 10m | Per-turn execution limit for async turns; overruns finalize as failed |
+| `MORIGN_TURN_CONCURRENCY` | 4 | Cross-session concurrency cap for async turns (same session is always serialized) |
+| `MORIGN_TURN_EVENT_RETENTION` | 168h | Retention for turn event logs of terminal turns, swept periodically |
 
 Other switches (skills injection, memory tiers, OAuth, Sentry, ...) are listed by `./morign usage`.
 

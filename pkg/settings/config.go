@@ -2,6 +2,7 @@ package settings
 
 import (
 	"log"
+	"time"
 
 	"github.com/kelseyhightower/envconfig"
 )
@@ -70,6 +71,11 @@ type Config struct {
 
 	// LLM调用循环次数限制，防止无限循环
 	MaxLoopIterations int `envconfig:"MAX_LOOP_ITERATIONS" default:"12"`
+
+	// 异步轮次：单轮执行上限、跨会话并发、事件日志保留期
+	TurnTimeout       time.Duration `envconfig:"TURN_TIMEOUT" default:"10m"`
+	TurnConcurrency   int           `envconfig:"TURN_CONCURRENCY" default:"4"`
+	TurnEventRetention time.Duration `envconfig:"TURN_EVENT_RETENTION" default:"168h"`
 
 	// 单次工具结果进入 LLM 上下文前的字符数上限，超出即截断；0 表示不限制
 	ToolResultMaxChars int `envconfig:"TOOL_RESULT_MAX_CHARS" default:"20000"`
